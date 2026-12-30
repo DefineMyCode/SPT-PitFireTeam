@@ -254,10 +254,10 @@ namespace pitTeam.Localization
                     "Snapshot cadence for follower battle recorder positional samples."),
                 hideHiredGear = Entry(
                     "Hide Hired Teammates' Gear",
-                    "Visually hide the helmet, body armor and backpack worn by teammates hired into your squad. Weapons stay visible. Visual only; does not affect stats, loot or saves."),
+                    "Visually hide the helmet, body armor, tactical rig and backpack worn by teammates hired into your squad. Weapons stay visible. Visual only; does not affect stats, loot or saves."),
                 hideRecruitedGear = Entry(
                     "Hide Recruited Followers' Gear",
-                    "Visually hide the helmet, body armor and backpack worn by followers recruited during a raid, including allied bosses. Weapons stay visible. Visual only; does not affect stats, loot or saves."),
+                    "Visually hide the helmet, body armor, tactical rig and backpack worn by followers recruited during a raid, including allied bosses. Weapons stay visible. Visual only; does not affect stats, loot or saves."),
 
                 gestures = new Dictionary<string, string>
                 {

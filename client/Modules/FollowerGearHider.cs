@@ -8,7 +8,7 @@ using UnityEngine;
 namespace pitTeam.Modules
 {
     /// <summary>
-    /// Visually hides the headwear, armor vest and backpack worn by squad followers.
+    /// Visually hides the headwear, armor vest, tactical rig and backpack worn by squad followers.
     /// Mirrors the approach used by the external GearToggle mod for the local player:
     /// collect the slot renderers (SlotView.Renderers, Dress renderers and the SlotView.Model
     /// subtree) and toggle Renderer.forceRenderingOff, rescanning periodically so LOD or gear
@@ -25,6 +25,7 @@ namespace pitTeam.Modules
         {
             EquipmentSlot.Headwear,
             EquipmentSlot.ArmorVest,
+            EquipmentSlot.TacticalVest,
             EquipmentSlot.Backpack
         };
 
