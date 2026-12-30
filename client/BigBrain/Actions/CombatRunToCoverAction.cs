@@ -4,6 +4,7 @@ using pitTeam.Components;
 using pitTeam.Modules;
 using pitTeam.Utils;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace pitTeam.BigBrain.Actions
 {
@@ -35,6 +36,12 @@ namespace pitTeam.BigBrain.Actions
         private float nextPressureRunRetryAt;
         private string? currentReason;
         private string? lastRecordedMovementState;
+        private int goToRequestCount;
+        private int lastLoggedRequestCount;
+        private bool hasLastGoToStatus;
+        private NavMeshPathStatus lastGoToStatus;
+        private bool arrivalLogged;
+        private float actionStartedAt;
 
         public CombatRunToCoverAction(BotOwner botOwner) : base(botOwner)
         {
@@ -47,6 +54,11 @@ namespace pitTeam.BigBrain.Actions
             base.Start();
             movementMode = MovementMode.Run;
             restoreRunGate.Reset();
+            goToRequestCount = 0;
+            lastLoggedRequestCount = 0;
+            hasLastGoToStatus = false;
+            arrivalLogged = false;
+            actionStartedAt = Time.time;
             StartRunMode();
         }
 
@@ -209,16 +221,16 @@ namespace pitTeam.BigBrain.Actions
 
             if ((!targetPointAssigned || Time.time >= nextPathRefreshTime) && targetCover != null)
             {
-                BotOwner.Memory.SetCoverPoints(targetCover);
-                BotOwner.GoToSomePointData.SetPoint(targetCover.Position);
-                targetPointAssigned = true;
-                nextPathRefreshTime = Time.time + PathRefreshInterval;
+                RequestCoverMove(targetCover.Position, walk: false);
             }
 
-            BotOwner.GoToSomePointData.UpdateToGo(true, 1f, 1f);
-
-            if (BotOwner.Mover.IsComeTo(ArrivalDistance, true, targetCover))
+            if (IsAtTargetCover())
             {
+                if (!arrivalLogged)
+                {
+                    arrivalLogged = true;
+                    LogMovementState("arrived", Vector3.Distance(BotOwner.Position, targetCover.Position));
+                }
                 SetCombatSprint(false);
                 StopCombatShooting();
                 BotOwner.Memory.ComeToPoint();
@@ -278,13 +290,111 @@ namespace pitTeam.BigBrain.Actions
 
             if ((!targetPointAssigned || Time.time >= nextPathRefreshTime) && targetCover != null)
             {
-                BotOwner.Memory.SetCoverPoints(targetCover);
-                BotOwner.GoToSomePointData.SetPoint(targetCover.Position);
-                targetPointAssigned = true;
-                nextPathRefreshTime = Time.time + PathRefreshInterval;
+                RequestCoverMove(targetCover.Position, walk: true);
+            }
+        }
+
+        /// <summary>
+        /// Sends the move request through the native BotOwner.GoToPoint channel. EFT 5.0
+        /// replicates bot movement only from this request; the client side mover
+        /// (BotMoverImpostor) is a stand in for the simulation, so GoToSomePointData.SetPoint /
+        /// UpdateToGo only plays the locomotion animation in place and never moves the bot.
+        /// </summary>
+        private void RequestCoverMove(Vector3 destination, bool walk)
+        {
+            if (targetCover == null)
+            {
+                return;
             }
 
-            BotOwner.GoToSomePointData.UpdateToGo(false, 1f, 1f);
+            BotOwner.Memory.SetCoverPoints(targetCover);
+            NavMeshPathStatus status = BotOwner.GoToPoint(
+                destination,
+                slowAtTheEnd: true,
+                reachDist: 0.5f,
+                getUpWithCheck: false,
+                mustHaveWay: false,
+                mustGetUp: true,
+                onlyShortTrie: false,
+                force: false);
+            targetPointAssigned = true;
+            nextPathRefreshTime = Time.time + PathRefreshInterval;
+            goToRequestCount++;
+            LogGoToRequest(destination, walk, status);
+        }
+
+        private bool IsAtTargetCover()
+        {
+            if (targetCover == null)
+            {
+                return false;
+            }
+
+            if ((BotOwner.Position - targetCover.Position).sqrMagnitude <= ArrivalDistance * ArrivalDistance)
+            {
+                return true;
+            }
+
+            try
+            {
+                return BotOwner.Mover != null && BotOwner.Mover.IsComeTo(ArrivalDistance, true, targetCover);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void LogGoToRequest(Vector3 destination, bool walk, NavMeshPathStatus status)
+        {
+            try
+            {
+                bool statusChanged = !hasLastGoToStatus || status != lastGoToStatus;
+                bool periodic = goToRequestCount - lastLoggedRequestCount >= 6;
+                if (goToRequestCount > 1 && !statusChanged && !periodic && status == NavMeshPathStatus.PathComplete)
+                {
+                    return;
+                }
+
+                lastLoggedRequestCount = goToRequestCount;
+                hasLastGoToStatus = true;
+                lastGoToStatus = status;
+                string line =
+                    $"[RunToCover] goto bot={BotOwner.Profile?.Nickname} id={BotOwner.ProfileId} reason={currentReason} " +
+                    $"mode={(walk ? "walk" : "run")} seq={goToRequestCount} target={destination} " +
+                    $"pos={BotOwner.Position} dist={Vector3.Distance(BotOwner.Position, destination):F1} " +
+                    $"status={status} reachDist=0.5 mover={BotOwner.Mover?.GetType().Name} " +
+                    $"moverState={BotOwner.Mover?.CurrentState} hasPath={BotOwner.Mover?.HasPathAndNoComplete} " +
+                    $"elapsed={(actionStartedAt > 0f ? Time.time - actionStartedAt : 0f):F1}";
+                if (status == NavMeshPathStatus.PathInvalid)
+                {
+                    pitFireTeam.Log.LogWarning(line);
+                }
+                else
+                {
+                    pitFireTeam.Log.LogInfo(line);
+                }
+            }
+            catch
+            {
+                // Diagnostics must never break the movement action.
+            }
+        }
+
+        private void LogMovementState(string stage, float distToTarget)
+        {
+            try
+            {
+                pitFireTeam.Log.LogInfo(
+                    $"[RunToCover] {stage} bot={BotOwner.Profile?.Nickname} id={BotOwner.ProfileId} reason={currentReason} " +
+                    $"seq={goToRequestCount} target={targetCover?.Position ?? Vector3.zero} pos={BotOwner.Position} " +
+                    $"dist={distToTarget:F1} elapsed={(actionStartedAt > 0f ? Time.time - actionStartedAt : 0f):F1} " +
+                    $"lastStatus={(hasLastGoToStatus ? lastGoToStatus.ToString() : "none")}");
+            }
+            catch
+            {
+                // Diagnostics must never break the movement action.
+            }
         }
 
         private void RestoreRunMode(CustomLayer.ActionData data, string gate)

@@ -95,6 +95,14 @@ namespace pitTeam.BigBrain
         private const float PatrolHealCoverArriveDistance = 2f;
         private const string PatrolHealCoverActionReason = "runToHeal";
         private const string PatrolHealWaitActionReason = "healCooldownWait";
+        // Bounded run-to-heal-cover: give up if the move makes no progress, never arrives,
+        // or the leader is too far away (fall back to healing in place / following).
+        private const float PatrolHealCoverArriveTimeout = 10f;
+        private const float PatrolHealCoverStallWindow = 2f;
+        private const float PatrolHealCoverStallDistance = 0.5f;
+        private const float PatrolHealCoverAbandonLeaderDistance = 45f;
+        private const float PatrolHealCoverResumeLeaderDistance = 25f;
+        private const float PatrolHealCoverRetryInterval = 60f;
         internal const string CombatReadinessWaitReason = "postCombatWait";
 
         private static readonly EquipmentSlot[] ReloadSlotOrder =
@@ -141,6 +149,12 @@ namespace pitTeam.BigBrain
         private bool patrolHealCoverSearchDone;
         private bool patrolHealCoverFallback;
         private bool patrolHealStartAnnounced;
+        private float patrolHealCoverActionStartedAt = 0f;
+        private float patrolHealCoverLastProgressAt = 0f;
+        private float patrolHealCoverFallbackUntil = 0f;
+        private Vector3 patrolHealCoverProgressAnchor;
+        private bool patrolHealCoverAbandoned = false;
+        private bool patrolHealCoverArrivalLogged = false;
         private BotFollowerPlayer? followerData;
 
         private Action? selectedAction = null;
@@ -268,6 +282,7 @@ namespace pitTeam.BigBrain
             nextHealStartCheckAt = 0f;
             selectedAction = null;
             ResetPatrolHealCoverState();
+            ResetPatrolHealCoverWatchdog();
             ResetReloadState();
             ResetStowedTacticalDeviceState();
             base.Stop();
@@ -286,6 +301,7 @@ namespace pitTeam.BigBrain
             healUseObserved = false;
             nextHealStartCheckAt = 0f;
             ResetPatrolHealCoverState();
+            ResetPatrolHealCoverWatchdog();
             ResetReloadState();
             ResetStowedTacticalDeviceState();
             BossPlayers.Instance?.GetFollower(BotOwner)?.ClearCombatIndependent();
@@ -360,7 +376,15 @@ namespace pitTeam.BigBrain
                     out bool hasPendingHealWork,
                     out bool hasRecoverableTopOffWork);
 
-                if (ShouldOwnPatrolHealAction(isUsingHeal, hasPendingHealWork, hasRecoverableTopOffWork))
+                if (patrolHealCoverAbandoned &&
+                    TryGetLeaderDistance(out float resumeLeaderDistance) &&
+                    resumeLeaderDistance <= PatrolHealCoverResumeLeaderDistance)
+                {
+                    patrolHealCoverAbandoned = false;
+                }
+
+                if ((!patrolHealCoverAbandoned || isUsingHeal) &&
+                    ShouldOwnPatrolHealAction(isUsingHeal, hasPendingHealWork, hasRecoverableTopOffWork))
                 {
                     if (!isUsingHeal && TryCreatePatrolHealCoverAction(out Action? coverAction))
                     {
@@ -484,7 +508,8 @@ namespace pitTeam.BigBrain
                         return IsPatrolHealCoverActionEnding(isUsingHeal || hasPendingHealWork || hasRecoverableTopOffWork);
                     }
 
-                    if (ShouldOwnPatrolHealAction(isUsingHeal, hasPendingHealWork, hasRecoverableTopOffWork))
+                    if (!patrolHealCoverAbandoned &&
+                        ShouldOwnPatrolHealAction(isUsingHeal, hasPendingHealWork, hasRecoverableTopOffWork))
                     {
                         return true;
                     }
@@ -746,7 +771,7 @@ namespace pitTeam.BigBrain
         {
             coverAction = null;
 
-            if (patrolHealCoverFallback || BotOwner == null)
+            if (patrolHealCoverFallback || Time.time < patrolHealCoverFallbackUntil || BotOwner == null)
             {
                 return false;
             }
@@ -758,12 +783,18 @@ namespace pitTeam.BigBrain
                 if (patrolHealCover == null)
                 {
                     patrolHealCoverFallback = true;
+                    DiagnosticInfo(
+                        $"[PatrolHealCover] noCover bot={BotOwner.Profile?.Nickname} id={BotOwner.ProfileId} " +
+                        $"pos={BotOwner.Position} searchRadius={PatrolHealCoverSearchRadius:F0} fallback=healInPlace");
                     return false;
                 }
             }
 
             if (patrolHealCover == null || !IsPatrolHealCoverValid(patrolHealCover))
             {
+                DiagnosticInfo(
+                    $"[PatrolHealCover] invalidCover bot={BotOwner.Profile?.Nickname} id={BotOwner.ProfileId} " +
+                    $"pos={BotOwner.Position} cover={patrolHealCover?.Position ?? Vector3.zero} fallback=healInPlace");
                 patrolHealCover = null;
                 patrolHealCoverFallback = true;
                 return false;
@@ -776,6 +807,11 @@ namespace pitTeam.BigBrain
 
             BotOwner.Memory.SetCoverPoints(patrolHealCover, "PatrolHealCover");
             AnnouncePatrolHealStartOnce();
+            patrolHealCoverActionStartedAt = Time.time;
+            patrolHealCoverLastProgressAt = Time.time;
+            patrolHealCoverProgressAnchor = BotOwner.Position;
+            patrolHealCoverArrivalLogged = false;
+            LogPatrolHealCover("enter", Vector3.Distance(BotOwner.Position, patrolHealCover.Position));
             coverAction = new Action(
                 typeof(CombatRunToCoverAction),
                 PatrolHealCoverActionReason,
@@ -791,6 +827,11 @@ namespace pitTeam.BigBrain
                 return true;
             }
 
+            if (IsPatrolHealCoverWatchdogTripped())
+            {
+                return true;
+            }
+
             if (patrolHealCover == null || !IsPatrolHealCoverValid(patrolHealCover))
             {
                 patrolHealCoverFallback = true;
@@ -798,7 +839,167 @@ namespace pitTeam.BigBrain
             }
 
             BotOwner.Memory.SetCoverPoints(patrolHealCover, "PatrolHealCover");
-            return IsAtPatrolHealCover();
+            if (IsAtPatrolHealCover())
+            {
+                if (!patrolHealCoverArrivalLogged)
+                {
+                    patrolHealCoverArrivalLogged = true;
+                    LogPatrolHealCover("arrived", Vector3.Distance(BotOwner.Position, patrolHealCover.Position));
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Watchdog for the runToHeal cover move. The move is a native GoToPoint request; if the
+        /// bot makes no progress for PatrolHealCoverStallWindow, does not reach the cover within
+        /// PatrolHealCoverArriveTimeout, or the leader is far away, the cover run is ended so the
+        /// layer falls back to healing in place (PatrolHealWaitAction / HealAction) or following.
+        /// </summary>
+        private bool IsPatrolHealCoverWatchdogTripped()
+        {
+            if (BotOwner == null || patrolHealCover == null)
+            {
+                return false;
+            }
+
+            float now = Time.time;
+            Vector3 position = BotOwner.Position;
+            if (patrolHealCoverActionStartedAt <= 0f || patrolHealCoverLastProgressAt <= 0f)
+            {
+                patrolHealCoverActionStartedAt = now;
+                patrolHealCoverLastProgressAt = now;
+                patrolHealCoverProgressAnchor = position;
+                return false;
+            }
+
+            float arriveWithMargin = PatrolHealCoverArriveDistance + 0.5f;
+            if ((position - patrolHealCover.Position).sqrMagnitude <= arriveWithMargin * arriveWithMargin)
+            {
+                return false;
+            }
+
+            if (BotOwner.DoorOpener != null && BotOwner.DoorOpener.Interacting)
+            {
+                // Opening a door is a legitimate reason to stand still; restart the stall window.
+                patrolHealCoverProgressAnchor = position;
+                patrolHealCoverLastProgressAt = now;
+                return false;
+            }
+
+            if ((position - patrolHealCoverProgressAnchor).sqrMagnitude >=
+                PatrolHealCoverStallDistance * PatrolHealCoverStallDistance)
+            {
+                patrolHealCoverProgressAnchor = position;
+                patrolHealCoverLastProgressAt = now;
+            }
+
+            float elapsed = now - patrolHealCoverActionStartedAt;
+            float stalledFor = now - patrolHealCoverLastProgressAt;
+            if (stalledFor >= PatrolHealCoverStallWindow)
+            {
+                TriggerPatrolHealCoverWatchdog($"stalled:{stalledFor:F1}s");
+                return true;
+            }
+
+            if (elapsed >= PatrolHealCoverArriveTimeout)
+            {
+                TriggerPatrolHealCoverWatchdog($"timeout:{elapsed:F1}s");
+                return true;
+            }
+
+            if (TryGetLeaderDistance(out float leaderDistance) &&
+                leaderDistance >= PatrolHealCoverAbandonLeaderDistance)
+            {
+                patrolHealCoverAbandoned = true;
+                TriggerPatrolHealCoverWatchdog($"leaderFar:{leaderDistance:F1}m");
+                return true;
+            }
+
+            return false;
+        }
+
+        private void TriggerPatrolHealCoverWatchdog(string cause)
+        {
+            float now = Time.time;
+            float elapsed = patrolHealCoverActionStartedAt > 0f ? now - patrolHealCoverActionStartedAt : 0f;
+            float stalledFor = patrolHealCoverLastProgressAt > 0f ? now - patrolHealCoverLastProgressAt : 0f;
+            Vector3 position = BotOwner.Position;
+            Vector3 coverPosition = patrolHealCover?.Position ?? Vector3.zero;
+            float moved = (position - patrolHealCoverProgressAnchor).magnitude;
+            float distToCover = patrolHealCover != null ? Vector3.Distance(position, patrolHealCover.Position) : -1f;
+            float leaderDistance = TryGetLeaderDistance(out float ld) ? ld : -1f;
+            DiagnosticWarning(
+                $"[PatrolHealWatchdog] bot={BotOwner?.Profile?.Nickname} id={BotOwner?.ProfileId} cause={cause} " +
+                $"elapsed={elapsed:F1} stalledFor={stalledFor:F1} moved={moved:F1} distToCover={distToCover:F1} " +
+                $"distToLeader={leaderDistance:F1} abandoned={patrolHealCoverAbandoned} " +
+                $"fallback={(patrolHealCoverAbandoned ? "followLeader" : "healInPlace")} " +
+                $"pos={position} cover={coverPosition} mover={BotOwner?.Mover?.GetType().Name} " +
+                $"moverState={BotOwner?.Mover?.CurrentState} hasPath={BotOwner?.Mover?.HasPathAndNoComplete} " +
+                $"pause={BotOwner?.Mover?.Pause} goTo={BotOwner?.GoToSomePointData?.Point ?? Vector3.zero} " +
+                $"firstAidUsing={BotOwner?.Medecine?.FirstAid?.Using} " +
+                $"retryIn={PatrolHealCoverRetryInterval:F0}s");
+
+            patrolHealCoverFallback = true;
+            patrolHealCoverFallbackUntil = now + PatrolHealCoverRetryInterval;
+            patrolHealCover = null;
+            patrolHealCoverActionStartedAt = 0f;
+            patrolHealCoverLastProgressAt = 0f;
+            patrolHealCoverArrivalLogged = false;
+        }
+
+        private void LogPatrolHealCover(string stage, float distToCover)
+        {
+            float leaderDistance = TryGetLeaderDistance(out float ld) ? ld : -1f;
+            DiagnosticInfo(
+                $"[PatrolHealCover] {stage} bot={BotOwner?.Profile?.Nickname} id={BotOwner?.ProfileId} " +
+                $"reason={PatrolHealCoverActionReason} pos={BotOwner?.Position} " +
+                $"cover={patrolHealCover?.Position ?? Vector3.zero} distToCover={distToCover:F1} " +
+                $"distToLeader={leaderDistance:F1} elapsed={(patrolHealCoverActionStartedAt > 0f ? Time.time - patrolHealCoverActionStartedAt : 0f):F1} " +
+                $"mover={BotOwner?.Mover?.GetType().Name} moverState={BotOwner?.Mover?.CurrentState}");
+        }
+
+        private bool TryGetLeaderDistance(out float distance)
+        {
+            distance = 0f;
+            try
+            {
+                if (BotOwner?.BotFollower?.BossToFollow is pitAIBossPlayer boss && boss.realPlayer != null)
+                {
+                    distance = Vector3.Distance(BotOwner.Position, boss.realPlayer.Position);
+                    return true;
+                }
+            }
+            catch
+            {
+                // Leader distance is only a watchdog input / diagnostic.
+            }
+
+            return false;
+        }
+
+        private static void DiagnosticInfo(string message)
+        {
+            try
+            {
+                pitFireTeam.Log.LogInfo(message);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void DiagnosticWarning(string message)
+        {
+            try
+            {
+                pitFireTeam.Log.LogWarning(message);
+            }
+            catch
+            {
+            }
         }
 
         private CustomNavigationPoint? FindPatrolHealCover()
@@ -867,6 +1068,18 @@ namespace pitTeam.BigBrain
             patrolHealCover = null;
             patrolHealCoverSearchDone = false;
             patrolHealCoverFallback = false;
+            patrolHealCoverActionStartedAt = 0f;
+            patrolHealCoverLastProgressAt = 0f;
+            patrolHealCoverArrivalLogged = false;
+        }
+
+        private void ResetPatrolHealCoverWatchdog()
+        {
+            patrolHealCoverActionStartedAt = 0f;
+            patrolHealCoverLastProgressAt = 0f;
+            patrolHealCoverArrivalLogged = false;
+            patrolHealCoverFallbackUntil = 0f;
+            patrolHealCoverAbandoned = false;
         }
 
         private void ResetPatrolHealCoverStateIfSequenceComplete()
@@ -877,6 +1090,8 @@ namespace pitTeam.BigBrain
             }
 
             ResetPatrolHealCoverState();
+            patrolHealCoverFallbackUntil = 0f;
+            patrolHealCoverAbandoned = false;
         }
 
         private void ResetPatrolHealStartAnnouncementIfSequenceComplete()
