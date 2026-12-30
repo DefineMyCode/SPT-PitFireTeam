@@ -182,6 +182,8 @@ namespace pitTeam
         public Dictionary<string, string> spawnPoint { get; set; }
         public Dictionary<string, string> battleRecorder { get; set; }
         public Dictionary<string, string> battleRecorderSnapshotIntervalMs { get; set; }
+        public Dictionary<string, string> hideHiredGear { get; set; }
+        public Dictionary<string, string> hideRecruitedGear { get; set; }
 
         // used only by BE
         public string[] returnItems { get; set; }
@@ -295,6 +297,8 @@ namespace pitTeam
 
         public static ConfigEntry<bool> battleRecorderEnabled;
         public static ConfigEntry<int> battleRecorderSnapshotIntervalMs;
+        public static ConfigEntry<bool> hideHiredGear;
+        public static ConfigEntry<bool> hideRecruitedGear;
         public static bool IsDebugBuild
         {
             get
@@ -779,6 +783,16 @@ namespace pitTeam
 
             GestureMenuUnsupportedCommandVisibility.ClearTrackedMenus();
             BattleRecorder.Shutdown();
+
+            if (hideHiredGear != null)
+            {
+                hideHiredGear.SettingChanged -= OnHideGearSettingChanged;
+            }
+            if (hideRecruitedGear != null)
+            {
+                hideRecruitedGear.SettingChanged -= OnHideGearSettingChanged;
+            }
+            FollowerGearHider.RestoreAll("plugin destroyed");
         }
 
         private static void RefreshPluginFlags()
@@ -1411,6 +1425,12 @@ namespace pitTeam
 
             battleRecorderSnapshotIntervalMs = Config.Bind("Miscellaneous", "28 BattleRecorderSnapshotIntervalMs", 200, new ConfigDescription(optionsLang.battleRecorderSnapshotIntervalMs["Description"], new AcceptableValueRange<int>(50, 1000), CreateConfigAttributes(-9999, showBattleRecorderSettings, optionsLang.battleRecorderSnapshotIntervalMs)));
 
+            hideHiredGear = Config.Bind("", "29 HideHiredGear", false, new ConfigDescription(optionsLang.hideHiredGear["Description"], null, CreateConfigAttributes(-1018, false, optionsLang.hideHiredGear)));
+            hideHiredGear.SettingChanged += OnHideGearSettingChanged;
+
+            hideRecruitedGear = Config.Bind("", "30 HideRecruitedGear", false, new ConfigDescription(optionsLang.hideRecruitedGear["Description"], null, CreateConfigAttributes(-1019, false, optionsLang.hideRecruitedGear)));
+            hideRecruitedGear.SettingChanged += OnHideGearSettingChanged;
+
 
             GameplayModeRuntime.Initialize(Config);
             Config.SaveOnConfigSet = true;
@@ -1420,6 +1440,12 @@ namespace pitTeam
         private void OnHideUnsupportedCommandsChanged(object sender, EventArgs e)
         {
             GestureMenuUnsupportedCommandVisibility.RefreshTrackedMenus();
+        }
+
+        private void OnHideGearSettingChanged(object sender, EventArgs e)
+        {
+            FollowerGearHider.RequestImmediateScan();
+            pitFireTeam.Log.LogInfo($"[HideGear] setting changed: hired={hideHiredGear?.Value} recruited={hideRecruitedGear?.Value}");
         }
 
         internal static void SyncServerSettingsNow()
@@ -1934,6 +1960,8 @@ namespace pitTeam
         internal void Update()
         {
             CheckLanguageSettingChanged();
+
+            FollowerGearHider.Tick();
 
             GameWorld gameWorld = Singleton<GameWorld>.Instance;
             if (gameWorld == null)

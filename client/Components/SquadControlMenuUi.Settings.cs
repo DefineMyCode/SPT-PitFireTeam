@@ -435,7 +435,9 @@ namespace pitTeam.Components
                 pitFireTeam.teleportKey,
                 pitFireTeam.healKey,
                 pitFireTeam.heatlhMultiplier,
-                pitFireTeam.botPrefetch))
+                pitFireTeam.botPrefetch,
+                pitFireTeam.hideHiredGear,
+                pitFireTeam.hideRecruitedGear))
             {
                 yield return setting;
             }
@@ -2484,6 +2486,8 @@ namespace pitTeam.Components
             if (entry == pitFireTeam.goToDistance) return language.goToDistance;
             if (entry == pitFireTeam.battleRecorderEnabled) return language.battleRecorder;
             if (entry == pitFireTeam.battleRecorderSnapshotIntervalMs) return language.battleRecorderSnapshotIntervalMs;
+            if (entry == pitFireTeam.hideHiredGear) return language.hideHiredGear;
+            if (entry == pitFireTeam.hideRecruitedGear) return language.hideRecruitedGear;
 
             return null;
         }
