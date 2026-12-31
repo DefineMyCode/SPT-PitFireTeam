@@ -1641,7 +1641,67 @@ namespace pitTeam
             if (path.status != NavMeshPathStatus.PathPartial || corners == null || corners.Length == 0) return false;
             return (corners[corners.Length - 1] - leaderFloor).sqrMagnitude <= 4f;
         }
+        /// <summary>
+        /// Last-resort placement used when a follower spawned far from its leader: transit
+        /// landing spots are often not covered by the navmesh at all, so TryFindTeleportSpot
+        /// has no leader floor to anchor on and finds nothing. This search only needs a
+        /// supported, walkable navmesh point on roughly the leader's level within maxRadius
+        /// of the leader; it does not require a path back to the leader floor. sampledOffset
+        /// is how far the tested candidate was from the navmesh point it snapped to.
+        /// </summary>
+        internal static bool TryFindNearbyNavMeshSpot(Vector3 anchor, List<Vector3> reservedSpots, int index,
+            float maxRadius, float heightTolerance, out Vector3 target, out float sampledOffset)
+        {
+            target = default;
+            sampledOffset = 0f;
+            const float baseRadius = 2.25f;
+            const float ringStep = 1.4f;
+            const float candidateSampleRadius = 2.5f;
+            const float minDistanceToAnchor = 2f;
+            const float minDistanceBetweenFollowers = 1.6f;
+            int maxRing = Mathf.Max(0, Mathf.FloorToInt((maxRadius - baseRadius) / ringStep + 0.001f));
+            int attempts = (maxRing + 1) * 8;
+            float seedAngle = UnityEngine.Random.Range(0f, 360f);
 
+            for (int attempt = 0; attempt < attempts; attempt++)
+            {
+                int ring = attempt / 8;
+                float radius = baseRadius + ring * ringStep;
+                float angle = seedAngle + (index * 67f) + (attempt * 45f);
+                float radians = angle * Mathf.Deg2Rad;
+                Vector3 candidate = anchor + new Vector3(Mathf.Cos(radians), 0f, Mathf.Sin(radians)) * radius;
+
+                if (!NavMesh.SamplePosition(candidate, out NavMeshHit hit, candidateSampleRadius, NavMesh.AllAreas)) continue;
+                if (Mathf.Abs(hit.position.y - anchor.y) > heightTolerance) continue;
+                if (!IsPointOnNavMesh(hit.position)) continue;
+                if ((hit.position - anchor).sqrMagnitude < minDistanceToAnchor * minDistanceToAnchor) continue;
+                if (!Physics.Raycast(hit.position + Vector3.up * 0.35f, Vector3.down, out RaycastHit support,
+                        0.8f, LayersMaskController.HighPolyWithTerrainMask, QueryTriggerInteraction.Ignore) ||
+                    Mathf.Abs(support.point.y - hit.position.y) > 0.35f) continue;
+                if (Physics.CheckCapsule(hit.position + Vector3.up * 0.4f, hit.position + Vector3.up * 1.45f,
+                        0.28f, LayersMaskController.HighPolyWithTerrainMask, QueryTriggerInteraction.Ignore)) continue;
+
+                bool overlaps = false;
+                if (reservedSpots != null)
+                {
+                    foreach (Vector3 spot in reservedSpots)
+                    {
+                        if ((hit.position - spot).sqrMagnitude < minDistanceBetweenFollowers * minDistanceBetweenFollowers)
+                        {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                }
+                if (overlaps) continue;
+
+                target = hit.position;
+                sampledOffset = Vector3.Distance(candidate, hit.position);
+                return true;
+            }
+
+            return false;
+        }
         private void _BotHeal()
         {
             Modules.Logger.LogInfo("Followers fix heal");

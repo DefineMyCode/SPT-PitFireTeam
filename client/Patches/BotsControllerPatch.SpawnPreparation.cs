@@ -71,6 +71,140 @@ namespace pitTeam.Patches
             }
         }
 
+        /// <summary>Max distance between the requested spawn spot and the actual one before the follower is moved.</summary>
+        private const float SpawnPositionTolerance = 5f;
+
+        /// <summary>How close the follower has to stay to the chosen teleport spot for the fix to count.</summary>
+        private const float SpawnPositionFixVerifyDistance = 1.5f;
+
+        private const int SpawnPositionFixAttempts = 3;
+
+        /// <summary>Time between a teleport and the position check, and between two attempts.</summary>
+        private const int SpawnPositionFixSettleMs = 200;
+
+        /// <summary>Search radius around the leader for the fallback navmesh point.</summary>
+        private const float SpawnPositionFixSearchRadius = 15f;
+
+        /// <summary>Allowed height difference between the leader and the fallback navmesh point.</summary>
+        private const float SpawnPositionFixHeightTolerance = 4f;
+
+        /// <summary>
+        /// Native BotCreatorClient.ActivateBot does not always honour the requested spawn
+        /// position: after a raid transit to Lighthouse it dropped every follower on the zone's
+        /// default spawn point 150-170 m away from the leader. Nothing in the native flow moves
+        /// them back, so the follower is checked once it is registered and, when it ended up
+        /// far from the requested spot, teleported to a free navmesh point near the leader.
+        /// The mover stop and teleport grace are the same ones the stranded-follower recovery
+        /// uses. Best effort only: the result is logged and the spawn continues either way.
+        /// </summary>
+        private static async Task EnsureFollowerSpawnPosition(BotOwner bot, BotFollowerPlayer follower,
+            pitAIBossPlayer leader, PositionNote requested, Func<bool> stillValid)
+        {
+            if (bot == null || leader?.realPlayer == null || requested == null) return;
+            try
+            {
+                Vector3 wanted = requested.position;
+                string name = bot.Profile?.Nickname ?? bot.ProfileId;
+                float wantedDist = Vector3.Distance(bot.Position, wanted);
+                pitTeam.Modules.Logger.LogInfo(
+                    $"[FollowerSpawn] placement check: bot={name}, requested={wanted}, actual={bot.Position}, dist={wantedDist:F1}");
+                if (wantedDist <= SpawnPositionTolerance) return;
+
+                // Let the freshly activated actor run one frame before it is judged or moved.
+                await Task.Yield();
+                for (int attempt = 1; attempt <= SpawnPositionFixAttempts; attempt++)
+                {
+                    if (!stillValid() || bot.BotState == EBotState.Disposed || bot.IsDead) return;
+                    Vector3 actual = bot.Position;
+                    Vector3 leaderPosition = leader.realPlayer.Transform.position;
+                    float leaderDist = Vector3.Distance(actual, leaderPosition);
+                    if (leaderDist <= SpawnPositionTolerance)
+                    {
+                        pitTeam.Modules.Logger.LogInfo(
+                            $"[FollowerSpawnFix] bot={name} already near leader: actual={actual}, leader={leaderPosition}, " +
+                            $"dist={leaderDist:F1}, attempt={attempt}");
+                        return;
+                    }
+
+                    var reserved = new List<Vector3> { leaderPosition };
+                    int index = 0;
+                    foreach (BotFollowerPlayer other in BossPlayers.GetFollowersByBoss(leader.realPlayer.ProfileId))
+                    {
+                        BotOwner otherBot = other?.GetBot();
+                        if (otherBot == null || ReferenceEquals(otherBot, bot)) continue;
+                        reserved.Add(otherBot.Position);
+                        index++;
+                    }
+
+                    // Same tolerated tiers as the stranded-follower recovery, then one last
+                    // fallback that only needs a walkable navmesh point on the leader's level:
+                    // transit landing spots are often not covered by the navmesh at all.
+                    float[][] tiers =
+                    {
+                        new[] { 0.65f, 0.65f, 5.05f, 1.4f },
+                        new[] { 1.5f, 1.5f, 6.45f, 2.0f },
+                        new[] { 2.5f, 2.5f, 9.25f, 3.0f },
+                    };
+                    Vector3 target = default;
+                    int usedTier = -1;
+                    float sampledOffset = 0f;
+                    for (int tier = 0; tier < tiers.Length; tier++)
+                    {
+                        float[] t = tiers[tier];
+                        if (pitFireTeam.TryFindTeleportSpot(leaderPosition, reserved, index, out target,
+                            t[0], t[1], t[2], t[3], out sampledOffset))
+                        {
+                            usedTier = tier;
+                            break;
+                        }
+                    }
+                    if (usedTier < 0 &&
+                        pitFireTeam.TryFindNearbyNavMeshSpot(leaderPosition, reserved, index,
+                            SpawnPositionFixSearchRadius, SpawnPositionFixHeightTolerance, out target, out sampledOffset))
+                    {
+                        usedTier = tiers.Length;
+                    }
+
+                    if (usedTier < 0)
+                    {
+                        pitFireTeam.Log.LogWarning(
+                            $"[FollowerSpawnFix] No free navmesh spot near leader for {name}: attempt={attempt}/{SpawnPositionFixAttempts}, " +
+                            $"actual={actual}, leader={leaderPosition}, distToLeader={leaderDist:F1}, " +
+                            $"distToRequested={Vector3.Distance(actual, wanted):F1}");
+                        await Task.Delay(SpawnPositionFixSettleMs);
+                        continue;
+                    }
+
+                    Vector3 before = actual;
+                    follower?.BeginTeleportGrace(target);
+                    bot.Mover?.Stop();
+                    bot.GetPlayer?.Teleport(target);
+                    // Keep the voxel binding in step with the new position.
+                    FollowerNavMeshBinding.Ensure(bot);
+                    FollowerMoverActivation.Ensure(bot);
+                    await Task.Delay(SpawnPositionFixSettleMs);
+                    if (!stillValid() || bot.BotState == EBotState.Disposed) return;
+
+                    Vector3 settled = bot.Position;
+                    float offsetToTarget = Vector3.Distance(settled, target);
+                    float settledLeaderDist = Vector3.Distance(settled, leader.realPlayer.Transform.position);
+                    bool fixedNow = offsetToTarget <= SpawnPositionFixVerifyDistance;
+                    pitTeam.Modules.Logger.LogInfo(
+                        $"[FollowerSpawnFix] attempt={attempt}/{SpawnPositionFixAttempts} bot={name}, tier={usedTier}, " +
+                        $"sampledRadius={sampledOffset:F2}, from={before}, target={target}, actual={settled}, " +
+                        $"offsetToTarget={offsetToTarget:F2}, distToLeader={settledLeaderDist:F1}, fixed={fixedNow}");
+                    if (fixedNow) return;
+                }
+
+                pitFireTeam.Log.LogWarning(
+                    $"[FollowerSpawnFix] Gave up for {name} after {SpawnPositionFixAttempts} attempts: actual={bot.Position}, " +
+                    $"requested={wanted}, dist={Vector3.Distance(bot.Position, wanted):F1}; the regular stuck recovery still applies.");
+            }
+            catch (Exception ex)
+            {
+                pitFireTeam.Log.LogWarning("[FollowerSpawnFix] placement check failed: " + ex.Message);
+            }
+        }
         /// <summary>
         /// Gives a manually created follower its personal navmesh voxel data.
         ///
@@ -365,6 +499,7 @@ namespace pitTeam.Patches
                 });
                 var follower = await registration.Task;
                 LogFollowerSpawnState(bot, profile, position);
+                await EnsureFollowerSpawnPosition(bot, follower, leader, position, ActorValid);
                 await FollowerSpawnReadiness.Wait(() => ActorValid() && IsRegisteredSpawn(bot, leader, follower),
                     () => IsSpawnReady(bot, leader, follower, expectedRole), () => Task.Delay(100));
                 Modules.Logger.LogInfo($"[FollowerSpawn] Registration and combat ready: follower={bot.ProfileId}");
