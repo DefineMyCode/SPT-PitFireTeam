@@ -688,6 +688,7 @@ namespace pitTeam
             EnablePatch(new FriendListInvitePlayerPanelPatch());
             EnablePatch(new TeammateContextMenuButtonsPatch());
             EnablePatch(new TeammateGroupContextMenuButtonsPatch());
+            EnablePatch(new InviteNotificationDiagPatch());
             EnablePatch(new ChatInvitePlayersPanelRefreshPatch());
             EnablePatch(new ChatCreateDialoguePanelRefreshPatch());
             EnablePatch(new ChatFriendsRequestsPanelRefreshPatch());

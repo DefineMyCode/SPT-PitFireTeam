@@ -523,10 +523,11 @@ namespace pitTeam.Patches
         }
 
         [PatchPrefix]
-        private static bool PatchPrefix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, ref bool __result)
+        private static bool PatchPrefix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, ref bool __result, out string __state)
         {
             if (button == ERaidPlayerButton.RemovePlayer)
             {
+                __state = "pass:RemovePlayer";
                 return true;
             }
 
@@ -534,21 +535,53 @@ namespace pitTeam.Patches
             EFT.UI.Matchmaker.IMatchmakerController controller = __instance?._matchmakerPlayersController;
             if (groupMember == null || controller == null || string.IsNullOrWhiteSpace(groupMember.AccountId))
             {
+                __state = "pass:missing-context";
                 return true;
             }
 
             if (!controller.IsInGroup(groupMember.AccountId))
             {
+                __state = "pass:not-in-group";
                 return true;
             }
 
             if (!IsTeammateAccountId(groupMember.AccountId))
             {
+                __state = "pass:not-teammate";
                 return true;
             }
 
             __result = false;
+            __state = "suppressed:teammate-in-group";
             return false;
+        }
+
+        // [InviteDiag] read-only observation of the native IsActive result; the prefix decision above is unchanged.
+        [PatchPostfix]
+        private static void PatchPostfix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, bool __result, string __state)
+        {
+            try
+            {
+                EFT.GroupPlayer groupMember = __instance?._selectedPlayer;
+                EFT.UI.Matchmaker.IMatchmakerController controller = __instance?._matchmakerPlayersController;
+                string accountId = groupMember?.AccountId ?? string.Empty;
+                string branch = __state ?? "<null>";
+                if (string.IsNullOrWhiteSpace(accountId))
+                {
+                    InviteDiag.LogThrottled("ctx", $"button={button} result={__result} branch={branch} accountId=<empty>", 5f);
+                    return;
+                }
+
+                bool teammate = InviteDiag.TryBool(() => IsTeammateAccountId(accountId));
+                bool linked = controller != null && (InviteDiag.TryBool(() => controller.IsInvitedByMe(accountId)) || InviteDiag.TryBool(() => controller.IsInGroup(accountId)));
+                float window = (teammate || linked) ? 1f : 3f;
+                string line = $"button={button} result={__result} branch={branch} accountId={accountId} teammate={teammate} linked={linked} nickname={InviteDiag.Try(() => groupMember?.Info?.Nickname ?? "<null>")} | {InviteDiag.Try(() => InviteDiag.DescribeController(controller, accountId))}";
+                InviteDiag.LogThrottled("ctx", line, window);
+            }
+            catch (Exception ex)
+            {
+                InviteDiag.LogFailure("context-menu", ex);
+            }
         }
 
         internal static bool IsTeammateAccountId(string accountId)
