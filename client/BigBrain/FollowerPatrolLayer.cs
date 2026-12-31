@@ -93,6 +93,9 @@ namespace pitTeam.BigBrain
         private const float HealStartCheckInterval = 0.25f;
         private const float PatrolHealCoverSearchRadius = 60f;
         private const float PatrolHealCoverArriveDistance = 2f;
+        private const float PatrolTreatmentHitSeconds = 1.25f;
+        private const float PatrolTreatmentBlockSeconds = 2.5f;
+        private const float PatrolTreatmentLogThrottleSeconds = 2f;
         private const string PatrolHealCoverActionReason = "runToHeal";
         private const string PatrolHealWaitActionReason = "healCooldownWait";
         // Bounded run-to-heal-cover: give up if the move makes no progress, never arrives,
@@ -155,6 +158,12 @@ namespace pitTeam.BigBrain
         private Vector3 patrolHealCoverProgressAnchor;
         private bool patrolHealCoverAbandoned = false;
         private bool patrolHealCoverArrivalLogged = false;
+        private float patrolHealBlockedUntil = 0f;
+        #if DEBUG
+        private string? lastPatrolTreatmentLogKey;
+        private float nextPatrolTreatmentLogAt;
+        private bool patrolTreatmentResumeLogPending;
+        #endif
         private BotFollowerPlayer? followerData;
 
         private Action? selectedAction = null;
@@ -383,9 +392,25 @@ namespace pitTeam.BigBrain
                     patrolHealCoverAbandoned = false;
                 }
 
-                if ((!patrolHealCoverAbandoned || isUsingHeal) &&
+                if (IsPatrolTreatmentHot(out string patrolTreatmentReason))
+                {
+                    // Only tear down heal state that actually exists; while merely hot and following
+                    // the leader this branch is a cheap no-op that keeps the block armed.
+                    bool patrolGuardWasUsingHeal = Utils.FollowerMedical.IsUsingMedical(BotOwner);
+                    bool wasHealing = isUsingHeal || isHealing || stoppedForHealDecision || patrolGuardWasUsingHeal;
+                    if (wasHealing || hasPendingHealWork || hasRecoverableTopOffWork)
+                    {
+                        AbortHealing();
+                    }
+
+                    patrolHealBlockedUntil = Mathf.Max(patrolHealBlockedUntil, Time.time + PatrolTreatmentBlockSeconds);
+                    RecordPatrolTreatmentEvent("intercept", patrolTreatmentReason, wasHealing, patrolGuardWasUsingHeal, hasPendingHealWork || hasRecoverableTopOffWork, PatrolTreatmentBlockSeconds);
+                }
+                else if ((Time.time >= patrolHealBlockedUntil || isUsingHeal) &&
+                    (!patrolHealCoverAbandoned || isUsingHeal) &&
                     ShouldOwnPatrolHealAction(isUsingHeal, hasPendingHealWork, hasRecoverableTopOffWork))
                 {
+                    NotifyPatrolTreatmentResumed(isUsingHeal, isHealing);
                     if (!isUsingHeal && TryCreatePatrolHealCoverAction(out Action? coverAction))
                     {
                         selectedAction = coverAction;
@@ -460,6 +485,19 @@ namespace pitTeam.BigBrain
                 bool isHealWaitAction = selectedAction?.Type == typeof(PatrolHealWaitAction);
                 bool isHealCoverAction = selectedAction?.Type == typeof(CombatRunToCoverAction);
                 bool isHealDecision = BotOwner.Brain.Agent?.LastResult().Action == BotLogicDecision.heal;
+
+                // HealGuard: a treatment already in progress (or its cooldown wait) ends as soon as
+                // bullets are flying, so the combat layer can pull the bot to cover or fire back.
+                if (!isHealCoverAction &&
+                    (isHealAction || isHealWaitAction || selectedAction?.Type == typeof(HealStimulatorsAction)) &&
+                    IsPatrolTreatmentHot(out string patrolTreatmentReason))
+                {
+                    bool patrolGuardWasUsingHeal = Utils.FollowerMedical.IsUsingMedical(BotOwner);
+                    AbortHealing();
+                    patrolHealBlockedUntil = Mathf.Max(patrolHealBlockedUntil, Time.time + PatrolTreatmentBlockSeconds);
+                    RecordPatrolTreatmentEvent("abortHeal", patrolTreatmentReason, true, patrolGuardWasUsingHeal, true, PatrolTreatmentBlockSeconds);
+                    return true;
+                }
 
                 if (isHealWaitAction)
                 {
@@ -600,7 +638,18 @@ namespace pitTeam.BigBrain
 
         private bool EndHealing()
         {
-            bool isHealAction = selectedAction?.Type == typeof(HealAction);
+        bool isHealAction = selectedAction?.Type == typeof(HealAction);
+
+        // HealGuard: same rule for the action-ending pass; never keep sipping a medkit while hot.
+        if ((isHealAction || selectedAction?.Type == typeof(PatrolHealWaitAction) || selectedAction?.Type == typeof(HealStimulatorsAction)) &&
+            IsPatrolTreatmentHot(out string patrolTreatmentReason))
+        {
+            bool patrolGuardWasUsingHeal = Utils.FollowerMedical.IsUsingMedical(BotOwner);
+            AbortHealing();
+            patrolHealBlockedUntil = Mathf.Max(patrolHealBlockedUntil, Time.time + PatrolTreatmentBlockSeconds);
+            RecordPatrolTreatmentEvent("abortHeal", patrolTreatmentReason, true, patrolGuardWasUsingHeal, true, PatrolTreatmentBlockSeconds);
+            return true;
+        }
 
             if (TryCompletePostCombatFullHealRestore())
             {
@@ -747,6 +796,100 @@ namespace pitTeam.BigBrain
             nextHealStartCheckAt = 0f;
             ResetPatrolHealCoverStateIfSequenceComplete();
             Utils.FollowerMedical.AbortHealing(BotOwner, recoverDestroyedSurgeryParts: true);
+        }
+
+        // HealGuard hot probe: fresh damage or incoming fire keeps patrol out of healing.
+        private bool IsPatrolTreatmentHot(out string reason)
+        {
+            reason = string.Empty;
+            if (FollowerCombatCommon.WasHitRecently(BotOwner, PatrolTreatmentHitSeconds))
+            {
+                reason = "healHitUnderFire";
+                return true;
+            }
+
+            if (BotOwner?.Memory?.IsUnderFire == true)
+            {
+                reason = "healExposedUnderFire";
+                return true;
+            }
+
+            return false;
+        }
+
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void NotifyPatrolTreatmentResumed(bool wasUsingHeal, bool isHealingFlag)
+        {
+        #if DEBUG
+            if (!patrolTreatmentResumeLogPending)
+            {
+                return;
+            }
+
+            patrolTreatmentResumeLogPending = false;
+            lastPatrolTreatmentLogKey = null;
+            RecordPatrolTreatmentEvent("resume", wasUsingHeal ? "healContinued" : "healRestart", isHealingFlag, wasUsingHeal, true, 0f);
+        #endif
+        }
+
+        // DEBUG-only [HealGuard][patrol] trace: intercept / abortHeal / resume, throttled per phase+reason.
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void RecordPatrolTreatmentEvent(string phase, string reason, bool wasHealing, bool wasUsingHeal, bool pendingWork, float blockSeconds)
+        {
+        #if DEBUG
+            try
+            {
+                if (!string.Equals(phase, "resume", StringComparison.Ordinal))
+                {
+                    patrolTreatmentResumeLogPending = true;
+                }
+
+                string key = phase + ":" + reason;
+                if (string.Equals(key, lastPatrolTreatmentLogKey, StringComparison.Ordinal) && Time.time < nextPatrolTreatmentLogAt)
+                {
+                    return;
+                }
+
+                lastPatrolTreatmentLogKey = key;
+                nextPatrolTreatmentLogAt = Time.time + PatrolTreatmentLogThrottleSeconds;
+
+                float hpCurrent = 0f;
+                float hpMaximum = 0f;
+                var healthController = BotOwner.GetPlayer?.HealthController;
+                if (healthController != null)
+                {
+                    foreach (EBodyPart part in EFT.HealthSystem.HealthHelper.RealBodyParts)
+                    {
+                        EFT.HealthSystem.ValueStruct partHealth = healthController.GetBodyPartHealth(part, false);
+                        hpCurrent += partHealth.Current;
+                        hpMaximum += partHealth.Maximum;
+                    }
+                }
+
+                float leaderDistance = -1f;
+                if (TryGetLeaderDistance(out float guardLeaderDistance))
+                {
+                    leaderDistance = guardLeaderDistance;
+                }
+
+                bool atHealCover = false;
+                if (patrolHealCover != null)
+                {
+                    Vector3 coverOffset = BotOwner.Position - patrolHealCover.Position;
+                    atHealCover = coverOffset.sqrMagnitude <= PatrolHealCoverArriveDistance * PatrolHealCoverArriveDistance;
+                }
+
+                Modules.Logger.LogInfo(
+                    $"[HealGuard][patrol] bot={BotOwner.Profile?.Nickname ?? BotOwner.name ?? "unknown"} id={BotOwner.ProfileId} " +
+                    $"phase={phase} reason={reason} hp={hpCurrent:0}/{hpMaximum:0} leaderDist={leaderDistance:0.0} " +
+                    $"inCover={BotOwner.Memory?.IsInCover == true} atHealCover={atHealCover} wasHealing={wasHealing} " +
+                    $"usingHeal={wasUsingHeal} pendingHeal={pendingWork} underFire={BotOwner.Memory?.IsUnderFire == true} " +
+                    $"sinceHit={Time.time - BotOwner.Memory.LastTimeHit:0.00} blockFor={blockSeconds:0.0}");
+            }
+            catch
+            {
+            }
+        #endif
         }
 
         private bool TryCompletePostCombatFullHealRestore()

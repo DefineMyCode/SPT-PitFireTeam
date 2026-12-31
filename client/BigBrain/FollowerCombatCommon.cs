@@ -22,6 +22,11 @@ namespace pitTeam.BigBrain
         private const float MinorFirstAidFightDeferDistance = 35f;
         private const float MinorFirstAidFightDeferRecentContactSeconds = 0.75f;
         private const float MinorFirstAidFightDeferMaxMissingHealth = 25f;
+        private const float TreatmentHitWindowSeconds = 1.25f;
+        private const float TreatmentHitBlockSeconds = 2.5f;
+        private const float TreatmentUnderFireBlockSeconds = 1.5f;
+        private const float TreatmentVisibleThreatBlockSeconds = 2f;
+        private const float TreatmentLogThrottleSeconds = 2f;
         private const float ShootCoverSuperiorNavImprovementFactor = 0.7f;
         private const float StableShootCoverRefreshInterval = 1.2f;
         private const float UnstableShootCoverRefreshInterval = 0.6f;
@@ -257,6 +262,11 @@ namespace pitTeam.BigBrain
         private float healBlockUntil;
         private float healStartedAt;
         private float healIdleStartedAt;
+        #if DEBUG
+        private string? lastTreatmentGuardLogKey;
+        private float nextTreatmentGuardLogAt;
+        private bool treatmentGuardResumeLogPending;
+        #endif
         private float stimStartedAt;
         private float nextCombatHealWorkRefreshAt;
         private float combatReloadRetryAt;
@@ -11660,6 +11670,16 @@ namespace pitTeam.BigBrain
 
         public AICoreActionResult<BotLogicDecision, CoreActionResultParams>? TryGetNeedHealDecision()
         {
+            AICoreActionResult<BotLogicDecision, CoreActionResultParams>? decision = TryGetNeedHealDecisionCore();
+            NotifyTreatmentGuardResumed(decision);
+            return decision;
+        }
+
+        // HealGuard: being hit or under fire always pauses a treatment, whether or not a cover
+        // flag claims protection; the bot must fight or move first, and only resumes healing
+        // after the short block expires without fresh pressure.
+        private AICoreActionResult<BotLogicDecision, CoreActionResultParams>? TryGetNeedHealDecisionCore()
+        {
             bool coverTried = false;
 
             if (botOwner.Medecine == null)
@@ -11736,6 +11756,13 @@ namespace pitTeam.BigBrain
 
             if (healBlockUntil >= Time.time)
             {
+                return null;
+            }
+
+            if (TryGetTreatmentPressureReason(out string treatmentReason))
+            {
+                float treatmentBlock = ArmTreatmentBlock(treatmentReason);
+                RecordTreatmentGuardEvent("defer", treatmentReason, IsBotAtCommittedHealCover(), botOwner.Memory.IsInCover, treatmentBlock);
                 return null;
             }
 
@@ -16885,7 +16912,7 @@ namespace pitTeam.BigBrain
             bool activelyHealing = botOwner.Medecine.FirstAid.Using || botOwner.Medecine.SurgicalKit.Using;
             if (TryGetExposedHealInterruptReason(out string exposedReason))
             {
-                CancelExposedHeal();
+                CancelExposedHeal(exposedReason);
                 return new AICoreActionEnd(exposedReason, true);
             }
 
@@ -16925,22 +16952,29 @@ namespace pitTeam.BigBrain
         {
             reason = string.Empty;
             EnemyInfo? goalEnemy = botOwner.Memory?.GoalEnemy;
-            if (!HasActiveCombatEnemy(goalEnemy) || goalEnemy == null)
-            {
-                return false;
-            }
-
-            bool protectedPosition = botOwner.Memory.IsInCover || IsBotAtCommittedHealCover();
-            if (goalEnemy.IsVisible && goalEnemy.CanShoot)
+            if (HasActiveCombatEnemy(goalEnemy) && goalEnemy != null && goalEnemy.IsVisible && goalEnemy.CanShoot)
             {
                 reason = "healExposedVisibleThreat";
                 return true;
             }
 
-            bool hotPressure = botOwner.Memory.IsUnderFire ||
-                               WasHitRecently(botOwner, 1.25f) ||
-                               FollowerAwareness.WasRecentlyDamaged(botOwner);
-            if (hotPressure && !protectedPosition)
+            return TryGetTreatmentPressureReason(out reason);
+        }
+
+        // HealGuard pressure probe: fresh damage or incoming fire is enough on its own.
+        // Only a committed heal cover the bot has actually reached still allows patching up
+        // under fire, and even that never survives an actual hit.
+        private bool TryGetTreatmentPressureReason(out string reason)
+        {
+            reason = string.Empty;
+            if (WasHitRecently(botOwner, TreatmentHitWindowSeconds) ||
+                FollowerAwareness.WasRecentlyDamaged(botOwner))
+            {
+                reason = "healHitUnderFire";
+                return true;
+            }
+
+            if (botOwner.Memory?.IsUnderFire == true && !IsBotAtCommittedHealCover())
             {
                 reason = "healExposedUnderFire";
                 return true;
@@ -16966,14 +17000,132 @@ namespace pitTeam.BigBrain
             return IsWithinCommittedCoverArrivalHoldDistance(cover);
         }
 
-        private void CancelExposedHeal()
+        private void CancelExposedHeal(string reason)
         {
+            bool wasAtHealCover = IsBotAtCommittedHealCover();
             ClearCommittedHealCover();
             FollowerMedical.CancelActiveMedical(botOwner);
             FollowerMedical.RefreshMedicalWork(botOwner);
-            healBlockUntil = Time.time + 0.75f;
+            float blockSeconds = ArmTreatmentBlock(reason);
             healStartedAt = 0f;
             healIdleStartedAt = 0f;
+            RecordTreatmentGuardEvent("interrupt", reason, wasAtHealCover, botOwner.Memory?.IsInCover == true, blockSeconds);
+        }
+
+        private static float GetTreatmentBlockSeconds(string reason)
+        {
+            switch (reason)
+            {
+                case "healHitUnderFire":
+                    return TreatmentHitBlockSeconds;
+                case "healExposedVisibleThreat":
+                    return TreatmentVisibleThreatBlockSeconds;
+                default:
+                    return TreatmentUnderFireBlockSeconds;
+            }
+        }
+
+        // Re-arming only extends the block while pressure is still present; once fire and
+        // hits stop, the short block expires on its own and healing resumes.
+        private float ArmTreatmentBlock(string reason)
+        {
+            float blockSeconds = GetTreatmentBlockSeconds(reason);
+            healBlockUntil = Mathf.Max(healBlockUntil, Time.time + blockSeconds);
+            return blockSeconds;
+        }
+
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void NotifyTreatmentGuardResumed(AICoreActionResult<BotLogicDecision, CoreActionResultParams>? decision)
+        {
+        #if DEBUG
+            try
+            {
+                if (!treatmentGuardResumeLogPending || decision == null)
+                {
+                    return;
+                }
+
+                BotLogicDecision action = decision.Action;
+                if (action != BotLogicDecision.heal && action != BotLogicDecision.healStimulators)
+                {
+                    return;
+                }
+
+                treatmentGuardResumeLogPending = false;
+                lastTreatmentGuardLogKey = null;
+                LogTreatmentGuard("resume", decision.Reason, false, botOwner.Memory?.IsInCover == true, 0f);
+            }
+            catch
+            {
+            }
+        #endif
+        }
+
+        // DEBUG-only [HealGuard] trace: every interrupt/defer plus the eventual resume.
+        // Throttled by phase+reason so repeated pressure ticks cannot flood the log.
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void RecordTreatmentGuardEvent(string phase, string reason, bool atCommittedHealCover, bool isInCover, float blockSeconds)
+        {
+        #if DEBUG
+            try
+            {
+                treatmentGuardResumeLogPending = true;
+                string key = phase + ":" + reason;
+                if (!string.Equals(key, lastTreatmentGuardLogKey, StringComparison.Ordinal) || Time.time >= nextTreatmentGuardLogAt)
+                {
+                    lastTreatmentGuardLogKey = key;
+                    nextTreatmentGuardLogAt = Time.time + TreatmentLogThrottleSeconds;
+                    LogTreatmentGuard(phase, reason, atCommittedHealCover, isInCover, blockSeconds);
+                }
+            }
+            catch
+            {
+            }
+        #endif
+        }
+
+        [System.Diagnostics.Conditional("DEBUG")]
+        private void LogTreatmentGuard(string phase, string reason, bool atCommittedHealCover, bool isInCover, float blockSeconds)
+        {
+        #if DEBUG
+            float hpCurrent = 0f;
+            float hpMaximum = 0f;
+            try
+            {
+                var healthController = botOwner.GetPlayer?.HealthController;
+                if (healthController != null)
+                {
+                    foreach (EBodyPart part in EFT.HealthSystem.HealthHelper.RealBodyParts)
+                    {
+                        ValueStruct partHealth = healthController.GetBodyPartHealth(part, false);
+                        hpCurrent += partHealth.Current;
+                        hpMaximum += partHealth.Maximum;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            float enemyDistance = -1f;
+            try
+            {
+                EnemyInfo? goalEnemy = botOwner.Memory?.GoalEnemy;
+                if (goalEnemy?.Person != null)
+                {
+                    enemyDistance = Vector3.Distance(botOwner.Position, goalEnemy.Person.Position);
+                }
+            }
+            catch
+            {
+            }
+
+            Modules.Logger.LogInfo(
+                $"[HealGuard][combat] bot={botOwner.Profile?.Nickname ?? botOwner.name ?? "unknown"} id={botOwner.ProfileId} " +
+                $"phase={phase} reason={reason} hp={hpCurrent:0}/{hpMaximum:0} enemyDist={enemyDistance:0.0} " +
+                $"isInCover={isInCover} atHealCover={atCommittedHealCover} underFire={botOwner.Memory?.IsUnderFire == true} " +
+                $"sinceHit={Time.time - botOwner.Memory.LastTimeHit:0.00} blockFor={blockSeconds:0.0}");
+        #endif
         }
 
         public AICoreActionEnd EndStimulators()

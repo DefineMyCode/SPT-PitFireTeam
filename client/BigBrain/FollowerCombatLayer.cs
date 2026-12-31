@@ -698,12 +698,15 @@ namespace pitTeam.BigBrain
                 }
             }
 
+            // HealGuard: a fresh hit wakes the combat layer even before any enemy contact was
+            // registered, so the follower breaks contact or returns fire instead of healing.
+            bool freshTreatmentDamage = FollowerAwareness.WasRecentlyDamaged(BotOwner);
             bool recentCombatThreat =
-                (hadCombatSinceActivation || (currentDecision is not null)) &&
-                FollowerAwareness.WasRecentlyHit(BotOwner);
-            return recentCombatThreat ||
-                   (BotOwner?.Memory?.IsUnderFire == true &&
-                    Time.time - BotOwner.Memory.LastTimeHit <= 2f);
+            (hadCombatSinceActivation || (currentDecision is not null)) &&
+            FollowerAwareness.WasRecentlyHit(BotOwner);
+            return freshTreatmentDamage || recentCombatThreat ||
+            (BotOwner?.Memory?.IsUnderFire == true &&
+            Time.time - BotOwner.Memory.LastTimeHit <= 2f);
         }
 
         private bool TryKeepActiveForOrderedPush()
