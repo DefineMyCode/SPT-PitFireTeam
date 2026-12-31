@@ -1,3 +1,4 @@
+#if DEBUG
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -303,7 +304,7 @@ namespace pitTeam.Patches
         }
 
         [PatchPostfix]
-        private static void PatchPostfix(MatchmakerPlayersController __instance, Notification __0, NotificationState __state, bool __runOriginal)
+        private static void PatchPostfix(MatchmakerPlayersController __instance, Notification __0, NotificationState __state)
         {
             try
             {
@@ -321,21 +322,9 @@ namespace pitTeam.Patches
             {
                 InviteDiag.LogFailure("notify-postfix", ex);
             }
-
-            // [InviteDiag] fix: an accepted group invite makes the native handler rebuild the friend list
-            // while the invite window is open; the rebuilt rows then ignore right-clicks until the window
-            // is closed and reopened. Re-running Show() with the remembered arguments does the same rebuild.
-            try
-            {
-                if (__runOriginal && __0 is NotificationInviteAccept)
-                {
-                    FriendListInvitePlayerPanelPatch.RefreshOpenInvitePanel("invite-accept");
-                }
-            }
-            catch (Exception ex)
-            {
-                InviteDiag.LogFailure("refresh-notify", ex);
-            }
         }
     }
 }
+
+#endif
+

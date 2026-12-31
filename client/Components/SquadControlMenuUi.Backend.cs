@@ -40,6 +40,7 @@ namespace pitTeam.Components
                 return;
             }
 
+#if DEBUG
             InviteDiag.Log($"[panel] ENTER InviteTeammateToGroup accountId={entry.AccountId} nickname={entry.Nickname} inGroup={InviteDiag.Try(() =>
             {
                 if (!TryGetMatchmakerController(out EFT.UI.Matchmaker.MatchmakerPlayersController diagController) || diagController == null)
@@ -49,6 +50,7 @@ namespace pitTeam.Components
 
                 return diagController.IsInGroup(entry.AccountId).ToString();
             })} inFlight={InviteDiag.Try(() => groupRequestsInFlight.Contains(entry.AccountId).ToString())} hasProperRaidKit={InviteDiag.Try(() => entry.HasProperRaidKit.ToString())} isWounded={InviteDiag.Try(() => entry.IsWounded.ToString())}");
+#endif
 
             // Wounded invites go to the server for a fresh recovery check and native decline.
             if (!entry.HasProperRaidKit && !entry.IsWounded)

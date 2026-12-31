@@ -363,14 +363,16 @@ namespace pitTeam.Patches
             s_lastShownController = controller;
         }
 
-        // [InviteDiag] Re-runs Show() on the panel that was opened last, with the same original arguments.
+        // Re-runs Show() on the panel that was opened last, with the same original arguments.
         // Only touches a panel that is still active; a closed or destroyed panel is ignored and the
         // remembered state is cleared (the next real Show() overwrites it anyway).
-        internal static void RefreshOpenInvitePanel(string trigger)
+        internal static void RefreshOpenInvitePanel()
         {
             if (s_refreshInProgress)
             {
-                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=already-refreshing");
+#if DEBUG
+                InviteDiag.Log("[refresh] skip reason=already-refreshing");
+#endif
                 return;
             }
 
@@ -380,34 +382,55 @@ namespace pitTeam.Patches
             EFT.UI.Matchmaker.IMatchmakerController? controller = s_lastShownController;
             if (panel == null || sourceFriendsList == null || controller == null || string.IsNullOrEmpty(profileAid))
             {
-                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=no-remembered-show panelNull={panel == null} friendsNull={sourceFriendsList == null} controllerNull={controller == null} aid={profileAid ?? "<null>"}");
+#if DEBUG
+                InviteDiag.Log($"[refresh] skip reason=no-remembered-show panelNull={panel == null} friendsNull={sourceFriendsList == null} controllerNull={controller == null} aid={profileAid ?? "<null>"}");
+#endif
                 return;
             }
 
-            bool active = InviteDiag.TryBool(() => panel.gameObject != null && panel.gameObject.activeInHierarchy);
-            if (!active)
+            if (!IsPanelActive(panel))
             {
                 s_lastShownPanel = null;
                 s_lastShownFriendsList = null;
                 s_lastShownController = null;
-                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=panel-not-active aid={profileAid}");
+#if DEBUG
+                InviteDiag.Log($"[refresh] skip reason=panel-not-active aid={profileAid}");
+#endif
                 return;
             }
 
             s_refreshInProgress = true;
             try
             {
-                InviteDiag.Log($"[refresh] ENTER Show trigger={trigger} aid={profileAid} before: {InviteFlowDiag.DescribePanel(panel)}");
+#if DEBUG
+                InviteDiag.Log($"[refresh] ENTER Show aid={profileAid} before: {InviteFlowDiag.DescribePanel(panel)}");
+#endif
                 panel.Show(profileAid, sourceFriendsList, controller);
-                InviteDiag.Log($"[refresh] EXIT Show trigger={trigger} aid={profileAid} after: {InviteFlowDiag.DescribePanel(panel)}");
+#if DEBUG
+                InviteDiag.Log($"[refresh] EXIT Show aid={profileAid} after: {InviteFlowDiag.DescribePanel(panel)}");
+#endif
             }
             catch (Exception ex)
             {
+#if DEBUG
                 InviteDiag.LogFailure("refresh-show", ex);
+#endif
             }
             finally
             {
                 s_refreshInProgress = false;
+            }
+        }
+
+        private static bool IsPanelActive(FriendListInvitePlayerPanel panel)
+        {
+            try
+            {
+                return panel.gameObject != null && panel.gameObject.activeInHierarchy;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -590,11 +613,10 @@ namespace pitTeam.Patches
         }
 
         [PatchPrefix]
-        private static bool PatchPrefix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, ref bool __result, out string __state)
+        private static bool PatchPrefix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, ref bool __result)
         {
             if (button == ERaidPlayerButton.RemovePlayer)
             {
-                __state = "pass:RemovePlayer";
                 return true;
             }
 
@@ -602,53 +624,21 @@ namespace pitTeam.Patches
             EFT.UI.Matchmaker.IMatchmakerController controller = __instance?._matchmakerPlayersController;
             if (groupMember == null || controller == null || string.IsNullOrWhiteSpace(groupMember.AccountId))
             {
-                __state = "pass:missing-context";
                 return true;
             }
 
             if (!controller.IsInGroup(groupMember.AccountId))
             {
-                __state = "pass:not-in-group";
                 return true;
             }
 
             if (!IsTeammateAccountId(groupMember.AccountId))
             {
-                __state = "pass:not-teammate";
                 return true;
             }
 
             __result = false;
-            __state = "suppressed:teammate-in-group";
             return false;
-        }
-
-        // [InviteDiag] read-only observation of the native IsActive result; the prefix decision above is unchanged.
-        [PatchPostfix]
-        private static void PatchPostfix(EFT.UI.Matchmaker.RaidGroupContextInteractions __instance, ERaidPlayerButton button, bool __result, string __state)
-        {
-            try
-            {
-                EFT.GroupPlayer groupMember = __instance?._selectedPlayer;
-                EFT.UI.Matchmaker.IMatchmakerController controller = __instance?._matchmakerPlayersController;
-                string accountId = groupMember?.AccountId ?? string.Empty;
-                string branch = __state ?? "<null>";
-                if (string.IsNullOrWhiteSpace(accountId))
-                {
-                    InviteDiag.LogThrottled("ctx", $"button={button} result={__result} branch={branch} accountId=<empty>", 5f);
-                    return;
-                }
-
-                bool teammate = InviteDiag.TryBool(() => IsTeammateAccountId(accountId));
-                bool linked = controller != null && (InviteDiag.TryBool(() => controller.IsInvitedByMe(accountId)) || InviteDiag.TryBool(() => controller.IsInGroup(accountId)));
-                float window = (teammate || linked) ? 1f : 3f;
-                string line = $"button={button} result={__result} branch={branch} accountId={accountId} teammate={teammate} linked={linked} nickname={InviteDiag.Try(() => groupMember?.Info?.Nickname ?? "<null>")} | {InviteDiag.Try(() => InviteDiag.DescribeController(controller, accountId))}";
-                InviteDiag.LogThrottled("ctx", line, window);
-            }
-            catch (Exception ex)
-            {
-                InviteDiag.LogFailure("context-menu", ex);
-            }
         }
 
         internal static bool IsTeammateAccountId(string accountId)

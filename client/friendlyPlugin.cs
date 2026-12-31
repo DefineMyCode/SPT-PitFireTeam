@@ -688,6 +688,9 @@ namespace pitTeam
             EnablePatch(new FriendListInvitePlayerPanelPatch());
             EnablePatch(new TeammateContextMenuButtonsPatch());
             EnablePatch(new TeammateGroupContextMenuButtonsPatch());
+            EnablePatch(new InviteAcceptedRefreshPatch());
+#if DEBUG
+            // [InviteDiag] read-only diagnostics; not compiled into Release builds.
             EnablePatch(new InviteNotificationDiagPatch());
             // [InviteDiag] round 2: trace the native invite click chain end to end (read-only).
             EnablePatch(new RaidContextExecuteInteractionDiagPatch());
@@ -702,9 +705,7 @@ namespace pitTeam
             EnablePatch(new FriendListRequestGroupContextMenuDiagPatch());
             EnablePatch(new FriendListRequestFriendContextMenuDiagPatch());
             EnablePatch(new FriendListRebuildDiagPatch());
-            // [InviteDiag] round 3: log-only row click trace (RaidReadyPlayerPanel.OnPointerClick / RaidReadyList.PlayerPanelOnPlayerClick).
-            EnablePatch(new RaidReadyPlayerPanelClickDiagPatch());
-            EnablePatch(new RaidReadyListClickDiagPatch());
+#endif
             EnablePatch(new ChatInvitePlayersPanelRefreshPatch());
             EnablePatch(new ChatCreateDialoguePanelRefreshPatch());
             EnablePatch(new ChatFriendsRequestsPanelRefreshPatch());

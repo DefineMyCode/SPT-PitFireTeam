@@ -1,3 +1,4 @@
+#if DEBUG
 using System;
 using System.Reflection;
 using System.Text;
@@ -572,83 +573,6 @@ namespace pitTeam.Patches
             return __exception;
         }
     }
-
-    // [InviteDiag] round 3: log-only trace of the teammate row click path in the invite dialog.
-    // RaidReadyPlayerPanel.OnPointerClick should fire for every left/right click on a ready-player row
-    // and hand the click to RaidReadyList.PlayerPanelOnPlayerClick via OnPlayerClickField.
-    internal sealed class RaidReadyPlayerPanelClickDiagPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(RaidReadyPlayerPanel), "OnPointerClick", new[] { typeof(PointerEventData) });
-        }
-
-        [PatchPrefix]
-        private static void PatchPrefix(RaidReadyPlayerPanel __instance, PointerEventData __0)
-        {
-            try
-            {
-                string line = "ENTER RaidReadyPlayerPanel.OnPointerClick"
-                    + $" button={InviteDiag.Try(() => __0 == null ? "<null>" : __0.button.ToString())}"
-                    + $" player={InviteDiag.Try(() => InviteFlowDiag.DescribeRaidPlayer(__instance._player))}"
-                    + $" enabled={InviteDiag.Try(() => __instance.enabled.ToString())}"
-                    + $" activeInHierarchy={InviteDiag.Try(() => __instance.gameObject.activeInHierarchy.ToString())}"
-                    + $" isActiveAndEnabled={InviteDiag.Try(() => __instance.isActiveAndEnabled.ToString())}"
-                    + $" OnPlayerClickFieldNull={InviteDiag.Try(() => (__instance.OnPlayerClickField == null).ToString())}";
-                InviteDiag.LogThrottled("rowclick", line, 0.5f);
-            }
-            catch (Exception ex)
-            {
-                InviteDiag.LogFailure("rowclick-prefix", ex);
-            }
-        }
-
-        [PatchFinalizer]
-        private static Exception PatchFinalizer(Exception __exception)
-        {
-            try
-            {
-                if (__exception != null)
-                {
-                    InviteDiag.Log($"[rowclick] THROW RaidReadyPlayerPanel.OnPointerClick ex={__exception.GetType().Name}: {__exception.Message}");
-                }
-            }
-            catch
-            {
-            }
-
-            return __exception;
-        }
-    }
-
-    // [InviteDiag] round 3: log-only trace of the list-side click relay. If [rowclick] fires but
-    // [listclick] does not, the row's OnPlayerClickField is not wired to this list; if [listclick] fires
-    // with OnPlayerClickFieldNull=True, the list itself lost its handler.
-    internal sealed class RaidReadyListClickDiagPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(RaidReadyList), "PlayerPanelOnPlayerClick", new[] { typeof(RaidPlayer), typeof(Vector2) });
-        }
-
-        [PatchPrefix]
-        private static void PatchPrefix(RaidReadyList __instance, RaidPlayer __0, Vector2 __1)
-        {
-            try
-            {
-                string line = "ENTER RaidReadyList.PlayerPanelOnPlayerClick"
-                    + $" player={InviteDiag.Try(() => InviteFlowDiag.DescribeRaidPlayer(__0))}"
-                    + $" pos={__1}"
-                    + $" OnPlayerClickFieldNull={InviteDiag.Try(() => (__instance.OnPlayerClickField == null).ToString())}"
-                    + $" playerPanels={InviteDiag.Try(() => (__instance._playerPanels?.Count ?? -1).ToString())}"
-                    + $" displayPlayers={InviteDiag.Try(() => (__instance._displayPlayersList?.Count ?? -1).ToString())}"
-                    + $" activeInHierarchy={InviteDiag.Try(() => __instance.gameObject.activeInHierarchy.ToString())}";
-                InviteDiag.LogThrottled("listclick", line, 0.2f);
-            }
-            catch (Exception ex)
-            {
-                InviteDiag.LogFailure("listclick-prefix", ex);
-            }
-        }
-    }
 }
+
+#endif
