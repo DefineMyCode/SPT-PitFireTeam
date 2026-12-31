@@ -27,7 +27,6 @@ namespace pitTeam.Patches
     internal static class FollowerMoverDiagnostics
     {
         private static readonly HashSet<string> FailureReported = new HashSet<string>(StringComparer.Ordinal);
-        private static readonly HashSet<string> ActivationTried = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, float> MotionLogAt = new Dictionary<string, float>(StringComparer.Ordinal);
         private static readonly Dictionary<string, float> GoToLogAt = new Dictionary<string, float>(StringComparer.Ordinal);
         private static bool inventoryDumped;
@@ -64,6 +63,17 @@ namespace pitTeam.Patches
         {
             try { pitTeam.Modules.Logger.LogInfo(message); }
             catch { /* A diagnostic must never break the raid. */ }
+        }
+
+        /// <summary>
+        /// Resets the per raid state so every raid in the process dumps its mover table
+        /// and reports mover failures again.
+        /// </summary>
+        internal static void ResetRaid()
+        {
+            inventoryDumped = false;
+            firstFollowerSeenAt = -1f;
+            FailureReported.Clear();
         }
 
         /// <summary>
@@ -179,37 +189,6 @@ namespace pitTeam.Patches
             catch (Exception ex)
             {
                 return "scan-failed:" + ex.Message;
-            }
-        }
-
-        /// <summary>
-        /// Brings the follower mover online.
-        ///
-        /// The mover of a bot the game activated itself is activated with it, and only an
-        /// activated impostor mover moves the bot (BotMoverImpostor._isWorks). A follower
-        /// the mod activates by hand never reaches that step, so the follower holds its
-        /// position no matter what the follow action asks for.
-        /// </summary>
-        internal static void MaybeActivateMover(BotOwner bot)
-        {
-            try
-            {
-                if (!IsFollower(bot)) return;
-                var impostor = bot.Mover as BotMoverImpostor;
-                if (impostor == null) return;
-                if (impostor._isWorks) return;
-                string id = bot.ProfileId ?? bot.Id.ToString();
-                if (!ActivationTried.Add(id)) return;
-
-                bool before = impostor._isWorks;
-                impostor.Activate();
-                Info($"[MoverActivate] bot={bot.Profile?.Nickname ?? id} " +
-                     $"before={before} after={impostor._isWorks} " +
-                     $"blocked={impostor.Blocked} hasPath={impostor.HasPathAndNoComplete}");
-            }
-            catch (Exception ex)
-            {
-                Info("[MoverActivate] activate failed: " + ex.Message);
             }
         }
 

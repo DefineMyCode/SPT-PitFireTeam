@@ -1544,6 +1544,8 @@ namespace pitTeam.Patches
             BotsControllerPatch.Controller = null;
 
             BotOwnerManualUpdatePatch.BotOwnerUpdate.Clear();
+            FollowerMoverActivation.ResetRaid();
+            FollowerMoverDiagnostics.ResetRaid();
 
             PingTeamates.Disable();
 

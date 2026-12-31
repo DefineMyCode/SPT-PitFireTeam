@@ -354,6 +354,12 @@ namespace pitTeam.Patches
                                 $"[FollowerSpawn] Activation flag forced: profile={bot.ProfileId}, state={bot.BotState}.");
                         }
                     }
+
+                    // A new scene builds a new mover for the same follower profile, so
+                    // the mover has to be brought online for every spawn, not only the
+                    // first one of the process. Activation only takes once the bot is
+                    // Active, hence the call after the flag has been forced.
+                    FollowerMoverActivation.Ensure(bot);
                     ObserveState(bot.BotState);
                     logRegistration();
                 });

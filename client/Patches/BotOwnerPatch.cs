@@ -74,7 +74,7 @@ namespace pitTeam.Patches
                         BotOwnerUpdateHub.InvokeFollower(__instance);
                     }
                     FollowerMoverDiagnostics.MaybeDumpInventory(__instance);
-                    FollowerMoverDiagnostics.MaybeActivateMover(__instance);
+                    FollowerMoverActivation.Ensure(__instance);
 
                 }
             }
