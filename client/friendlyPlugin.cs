@@ -1536,18 +1536,45 @@ namespace pitTeam
 
         internal static bool TryFindTeleportSpot(Vector3 playerPosition, List<Vector3> reservedSpots, int index, out Vector3 target)
         {
+            // Strict placement (original tolerances), kept first and also used by the manual teleport command.
+            return TryFindTeleportSpot(playerPosition, reservedSpots, index, out target,
+                StrictPlayerSampleRadius, StrictHeightTolerance, StrictMaxRingRadius, StrictCandidateSampleRadius, out _);
+        }
+
+        // Strict placement tolerances of TryFindTeleportSpot.
+        private const float StrictPlayerSampleRadius = 0.65f;
+        private const float StrictHeightTolerance = 0.65f;
+        private const float StrictMaxRingRadius = 5.05f;
+        private const float StrictCandidateSampleRadius = 1.4f;
+
+        /// <summary>
+        /// Relaxed variant used by the stranded-follower recovery: the same placement rules, but the
+        /// caller may widen the floor sample radius, the allowed height difference and the ring
+        /// searched around the leader. Every accepted candidate is still real navmesh floor with
+        /// ground underneath and free space for the capsule, and has to be able to path back to the
+        /// sampled leader floor. sampledOffset is how far the tested candidate was from the navmesh
+        /// point it snapped to.
+        /// </summary>
+        internal static bool TryFindTeleportSpot(Vector3 playerPosition, List<Vector3> reservedSpots, int index, out Vector3 target,
+            float playerSampleRadius, float heightTolerance, float maxRingRadius, float candidateSampleRadius, out float sampledOffset)
+        {
             target = default;
+            sampledOffset = 0f;
             const float minDistanceToPlayer = 2f;
             const float minDistanceBetweenFollowers = 1.6f;
-            const float sampleRadius = 1.4f;
             const float baseRadius = 2.25f;
             const float ringStep = 1.4f;
-            if (!NavMesh.SamplePosition(playerPosition, out NavMeshHit playerFloor, 0.65f, NavMesh.AllAreas) ||
-                Mathf.Abs(playerFloor.position.y - playerPosition.y) > 0.65f) return false;
+            if (!NavMesh.SamplePosition(playerPosition, out NavMeshHit playerFloor, playerSampleRadius, NavMesh.AllAreas) ||
+                Mathf.Abs(playerFloor.position.y - playerPosition.y) > heightTolerance) return false;
 
+            // 8 angles per ring, rings from baseRadius up to maxRingRadius. With the strict
+            // maxRingRadius (5.05) this is the original 3 rings / 24 attempts.
+            int maxRing = Mathf.Max(0, Mathf.FloorToInt((maxRingRadius - baseRadius) / ringStep + 0.001f));
+            int attempts = (maxRing + 1) * 8;
             float seedAngle = UnityEngine.Random.Range(0f, 360f);
+            NavMeshPath reachPath = new NavMeshPath();
 
-            for (int attempt = 0; attempt < 24; attempt++)
+            for (int attempt = 0; attempt < attempts; attempt++)
             {
                 int ring = attempt / 8;
                 float radius = baseRadius + ring * ringStep;
@@ -1555,9 +1582,9 @@ namespace pitTeam
                 float radians = angle * Mathf.Deg2Rad;
                 Vector3 candidate = playerPosition + new Vector3(Mathf.Cos(radians), 0f, Mathf.Sin(radians)) * radius;
 
-                if (NavMesh.SamplePosition(candidate, out NavMeshHit hit, sampleRadius, NavMesh.AllAreas))
+                if (NavMesh.SamplePosition(candidate, out NavMeshHit hit, candidateSampleRadius, NavMesh.AllAreas))
                 {
-                    if (Mathf.Abs(hit.position.y - playerFloor.position.y) > 0.65f ||
+                    if (Mathf.Abs(hit.position.y - playerFloor.position.y) > heightTolerance ||
                         NavMesh.Raycast(playerFloor.position, hit.position, out _, NavMesh.AllAreas) ||
                         !Physics.Raycast(hit.position + Vector3.up * 0.35f, Vector3.down, out RaycastHit support,
                             0.8f, LayersMaskController.HighPolyWithTerrainMask, QueryTriggerInteraction.Ignore) ||
@@ -1579,15 +1606,40 @@ namespace pitTeam
                             break;
                         }
                     }
-                    if (!overlaps)
+                    if (overlaps)
                     {
-                        target = hit.position;
-                        return true;
+                        continue;
                     }
+
+                    // Final legality check: the snapped point has to really be on the mesh (not
+                    // merely near it) and the leader floor has to be reachable from it, or the
+                    // follower would be dropped on an island it cannot walk off.
+                    if (!IsPointOnNavMesh(hit.position)) continue;
+                    if (!CanReachLeaderFloor(hit.position, playerFloor.position, reachPath)) continue;
+
+                    target = hit.position;
+                    sampledOffset = Vector3.Distance(candidate, hit.position);
+                    return true;
                 }
             }
 
             return false;
+        }
+
+        private static bool IsPointOnNavMesh(Vector3 point)
+        {
+            if (!NavMesh.SamplePosition(point, out NavMeshHit onMesh, 0.25f, NavMesh.AllAreas)) return false;
+            if ((onMesh.position - point).sqrMagnitude > 0.09f) return false;
+            return !NavMesh.FindClosestEdge(point, out NavMeshHit edge, NavMesh.AllAreas) || edge.distance <= 0.35f;
+        }
+
+        private static bool CanReachLeaderFloor(Vector3 point, Vector3 leaderFloor, NavMeshPath path)
+        {
+            if (!NavMesh.CalculatePath(point, leaderFloor, NavMesh.AllAreas, path)) return false;
+            if (path.status == NavMeshPathStatus.PathComplete) return true;
+            Vector3[] corners = path.corners;
+            if (path.status != NavMeshPathStatus.PathPartial || corners == null || corners.Length == 0) return false;
+            return (corners[corners.Length - 1] - leaderFloor).sqrMagnitude <= 4f;
         }
 
         private void _BotHeal()

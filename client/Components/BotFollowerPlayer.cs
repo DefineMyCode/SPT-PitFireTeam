@@ -165,7 +165,18 @@ namespace pitTeam.Components
         private Vector3 _lastFollowerProbePosition;
         private float _lastFollowerProbeAt;
         private float _stuckSince;
+        // Stall time accumulated across the 4 s stall reports on this streak. Those reports reset
+        // _stuckSince, so it cannot be used to measure the whole streak.
+        private float _stuckReportedSeconds;
+        private float _nextRecoveryFailLogAt;
+        // Teleport recovery distance: a follower stalled at least this far from the leader is
+        // pulled back by teleport. Kept at 80 m; normal following lag recorded in play peaks
+        // near 30 m and is never teleported.
         private const float StrandedFollowerDistance = 80f;
+        // Distance-independent fallback: a stall this long while outside follow distance, in a
+        // peaceful pitTeam layer only, also triggers the teleport recovery.
+        private const float StuckTeleportAfterSeconds = 30f;
+        private const float RecoveryFailLogIntervalSeconds = 20f;
         private const float TeleportGraceSeconds = 0.45f;
         private const float TeleportReteleportDistance = 1.5f;
         private const float LootedWeaponPromotionCheckInterval = 0.75f;
@@ -408,6 +419,10 @@ namespace pitTeam.Components
             CaptureInitialHolsterWeapon(finalAttempt: false);
 
             if (player.realPlayer.Side != EPlayerSide.Savage) NpcMessage.AddNpc(bot, isSquad);
+
+            ResetStuckTracking();
+            _lastFollowerProbeAt = 0f;
+            _lastFollowerProbePosition = default;
 
         }
 
@@ -3229,7 +3244,7 @@ namespace pitTeam.Components
             {
                 _lastFollowerProbeAt = now;
                 _lastFollowerProbePosition = position;
-                _stuckSince = 0f;
+                ResetStuckTracking();
                 return;
             }
 
@@ -3237,7 +3252,7 @@ namespace pitTeam.Components
             if ((position - _lastFollowerProbePosition).sqrMagnitude > 0.09f)
             {
                 _lastFollowerProbePosition = position;
-                _stuckSince = 0f;
+                ResetStuckTracking();
                 return;
             }
 
@@ -3249,7 +3264,9 @@ namespace pitTeam.Components
 
             if (now - _stuckSince < 4f) return;
 
+            float reportSeconds = now - _stuckSince + 4f;
             _stuckSince = now;
+            _stuckReportedSeconds += reportSeconds;
             float leaderDistance = Vector3.Distance(position, _player?.realPlayer?.Position ?? position);
             // Standing still next to the leader is the intended behaviour, not a stall.
             // Only a follower that stopped while it should have been moving is reported.
@@ -3258,7 +3275,7 @@ namespace pitTeam.Components
             // The detailed stall report is a diagnostic; the release build only reports the
             // case where the follower is actually far enough away to be recovered.
             pitTeam.Modules.Logger.LogInfo(
-                $"[FollowerStuck] nick={owner?.Profile?.Nickname}, stuck for {now - _stuckSince + 4f:F0}s, " +
+                $"[FollowerStuck] nick={owner?.Profile?.Nickname}, stuck for {reportSeconds:F0}s (streak={_stuckReportedSeconds:F0}s), " +
                 $"pos={Fmt(position)}, leaderDist={leaderDistance:F1}, followDist={followDistance:F1}, " +
                 $"moverType={owner?.Mover?.GetType().Name}, moverState={owner?.Mover?.CurrentState}, " +
                 $"hasPath={owner?.Mover?.HasPathAndNoComplete}, pause={owner?.Mover?.Pause}, " +
@@ -3266,6 +3283,18 @@ namespace pitTeam.Components
                 $"goTo={Fmt(owner?.GoToSomePointData?.Point ?? Vector3.zero)}");
 
             RecoverStrandedFollower(owner, position, leaderDistance);
+        }
+
+        /// <summary>
+        /// Clears the stall streak. Called whenever the follower moves, whenever the probe was
+        /// interrupted, after a recovery and from the constructor so nothing carries over from a
+        /// previous raid.
+        /// </summary>
+        private void ResetStuckTracking()
+        {
+            _stuckSince = 0f;
+            _stuckReportedSeconds = 0f;
+            _nextRecoveryFailLogAt = 0f;
         }
 
         /// <summary>
@@ -3294,8 +3323,16 @@ namespace pitTeam.Components
         private void RecoverStrandedFollower(BotOwner owner, Vector3 position, float leaderDistance)
         {
             if (owner == null || _player?.realPlayer == null) return;
-            if (leaderDistance < StrandedFollowerDistance) return;
+            float stuckSeconds = _stuckReportedSeconds;
+            bool tooFar = leaderDistance >= StrandedFollowerDistance;
+            bool stalledTooLong = stuckSeconds >= StuckTeleportAfterSeconds && IsPeacefulFollowerLayer(owner);
+            if (!tooFar && !stalledTooLong) return;
+            // Never pull a follower out of a native danger reaction: AvoidDanger/holdPosition can
+            // last a minute or more (BTR, artillery, grenades) and resolves on its own.
+            if (IsNativeDangerAvoidanceActive(owner)) return;
 
+            float now = Time.time;
+            string reason = tooFar ? "distance" : "stalled";
             try
             {
                 Vector3 leaderPosition = _player.realPlayer.Transform.position;
@@ -3308,24 +3345,98 @@ namespace pitTeam.Components
                     index++;
                 }
 
-                if (!pitFireTeam.TryFindTeleportSpot(leaderPosition, reserved, index, out Vector3 target))
+                // Strict placement first (same tolerances as the manual teleport command); only
+                // when that finds nothing, widen the leader floor sample, the height tolerance
+                // and the ring searched around the leader. Columns: leader sample radius, height
+                // tolerance, max ring radius, candidate sample radius.
+                float[][] tiers =
                 {
-                    pitTeam.Modules.Logger.LogError(
-                        $"[FollowerStuck] No free spot to recover {owner.Profile?.Nickname} (dist={leaderDistance:F1}).");
+                    new[] { 0.65f, 0.65f, 5.05f, 1.4f },
+                    new[] { 1.5f, 1.5f, 6.45f, 2.0f },
+                    new[] { 2.5f, 2.5f, 9.25f, 3.0f },
+                };
+                Vector3 target = default;
+                int usedTier = -1;
+                float sampledOffset = 0f;
+                for (int tier = 0; tier < tiers.Length; tier++)
+                {
+                    float[] t = tiers[tier];
+                    if (pitFireTeam.TryFindTeleportSpot(leaderPosition, reserved, index, out target,
+                        t[0], t[1], t[2], t[3], out sampledOffset))
+                    {
+                        usedTier = tier;
+                        break;
+                    }
+                }
+
+                if (usedTier < 0)
+                {
+                    // Rate limited: a failed spot search repeats every 4 s while the stall lasts.
+                    if (now >= _nextRecoveryFailLogAt)
+                    {
+                        _nextRecoveryFailLogAt = now + RecoveryFailLogIntervalSeconds;
+                        pitTeam.Modules.Logger.LogError(
+                            $"[FollowerStuck] No free spot to recover {owner.Profile?.Nickname} (reason={reason}, dist={leaderDistance:F1}, stuck={stuckSeconds:F0}s; strict and relaxed tiers exhausted).");
+                    }
                     return;
                 }
 
+                float ring = tiers[usedTier][2];
+                float heightTolerance = tiers[usedTier][1];
                 BeginTeleportGrace(target);
                 owner.Mover.Stop();
                 owner.GetPlayer.Teleport(target);
                 _lastFollowerProbePosition = target;
-                _stuckSince = 0f;
+                ResetStuckTracking();
                 pitTeam.Modules.Logger.LogInfo(
-                    $"[FollowerStuck] Recovered {owner.Profile?.Nickname}: dist={leaderDistance:F1} -> {target}");
+                    $"[FollowerStuck] Recovered {owner.Profile?.Nickname} by teleport: reason={reason}, dist={leaderDistance:F1}, " +
+                    $"stuck={stuckSeconds:F0}s, tier={usedTier}, ring={ring:F2}, heightTol={heightTolerance:F2}, " +
+                    $"sampledRadius={sampledOffset:F2}, target={target}");
             }
             catch (Exception ex)
             {
                 pitTeam.Modules.Logger.LogError("[FollowerStuck] recovery failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// True while a native danger reaction owns the bot (AvoidDanger layer, BTR, artillery,
+        /// grenades, flash). The teleport recovery must not fight those.
+        /// </summary>
+        private static bool IsNativeDangerAvoidanceActive(BotOwner owner)
+        {
+            try
+            {
+                string layer = owner?.Brain?.ActiveLayerName();
+                if (!string.IsNullOrEmpty(layer) && layer.IndexOf("AvoidDanger", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (owner?.BewareGrenade?.ShallRunAway() == true) return true;
+                if (owner?.BewareBTR?.ShallRunAway() == true) return true;
+                if (owner?.ArtilleryDangerPlace?.ShallRunAway() == true) return true;
+                if (owner?.BotTurnAwayLight?.IsActive == true) return true;
+                if (owner?.FlashGrenade?.IsFlashed == true) return true;
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The distance-independent recovery only fires while one of the mod's own peaceful
+        /// layers drives the follower, never while a combat layer holds a position on purpose.
+        /// </summary>
+        private static bool IsPeacefulFollowerLayer(BotOwner owner)
+        {
+            try
+            {
+                string layer = owner?.Brain?.ActiveLayerName();
+                if (string.IsNullOrEmpty(layer)) return false;
+                return layer.StartsWith("pitTeam.", StringComparison.Ordinal) &&
+                       layer.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) < 0;
+            }
+            catch
+            {
+                return false;
             }
         }
 
