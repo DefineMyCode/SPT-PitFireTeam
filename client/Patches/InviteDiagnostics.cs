@@ -303,27 +303,38 @@ namespace pitTeam.Patches
         }
 
         [PatchPostfix]
-        private static void PatchPostfix(MatchmakerPlayersController __instance, Notification __0, NotificationState __state)
+        private static void PatchPostfix(MatchmakerPlayersController __instance, Notification __0, NotificationState __state, bool __runOriginal)
         {
             try
             {
-                if (__state == null)
+                if (__state != null)
                 {
-                    return;
+                    IMatchmakerController controller = __instance;
+                    string afterCounts = $"groupPlayers={InviteDiag.Try(() => (controller?.GroupPlayers?.Count ?? -1).ToString())} sentInvites={InviteDiag.Try(() => (controller?.SentInvites?.Count ?? -1).ToString())}";
+                    if (__state.Related || !string.Equals(afterCounts, __state.BeforeCounts, StringComparison.Ordinal))
+                    {
+                        InviteDiag.Log($"[notify] AFTER handler: {InviteDiag.DescribeNotification(__0)} | before: {__state.BeforeCounts} | after: {afterCounts} | {InviteDiag.DescribeController(controller)}");
+                    }
                 }
-
-                IMatchmakerController controller = __instance;
-                string afterCounts = $"groupPlayers={InviteDiag.Try(() => (controller?.GroupPlayers?.Count ?? -1).ToString())} sentInvites={InviteDiag.Try(() => (controller?.SentInvites?.Count ?? -1).ToString())}";
-                if (!__state.Related && string.Equals(afterCounts, __state.BeforeCounts, StringComparison.Ordinal))
-                {
-                    return;
-                }
-
-                InviteDiag.Log($"[notify] AFTER handler: {InviteDiag.DescribeNotification(__0)} | before: {__state.BeforeCounts} | after: {afterCounts} | {InviteDiag.DescribeController(controller)}");
             }
             catch (Exception ex)
             {
                 InviteDiag.LogFailure("notify-postfix", ex);
+            }
+
+            // [InviteDiag] fix: an accepted group invite makes the native handler rebuild the friend list
+            // while the invite window is open; the rebuilt rows then ignore right-clicks until the window
+            // is closed and reopened. Re-running Show() with the remembered arguments does the same rebuild.
+            try
+            {
+                if (__runOriginal && __0 is NotificationInviteAccept)
+                {
+                    FriendListInvitePlayerPanelPatch.RefreshOpenInvitePanel("invite-accept");
+                }
+            }
+            catch (Exception ex)
+            {
+                InviteDiag.LogFailure("refresh-notify", ex);
             }
         }
     }

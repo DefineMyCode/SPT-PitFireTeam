@@ -702,6 +702,9 @@ namespace pitTeam
             EnablePatch(new FriendListRequestGroupContextMenuDiagPatch());
             EnablePatch(new FriendListRequestFriendContextMenuDiagPatch());
             EnablePatch(new FriendListRebuildDiagPatch());
+            // [InviteDiag] round 3: log-only row click trace (RaidReadyPlayerPanel.OnPointerClick / RaidReadyList.PlayerPanelOnPlayerClick).
+            EnablePatch(new RaidReadyPlayerPanelClickDiagPatch());
+            EnablePatch(new RaidReadyListClickDiagPatch());
             EnablePatch(new ChatInvitePlayersPanelRefreshPatch());
             EnablePatch(new ChatCreateDialoguePanelRefreshPatch());
             EnablePatch(new ChatFriendsRequestsPanelRefreshPatch());

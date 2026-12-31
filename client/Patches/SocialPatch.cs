@@ -338,10 +338,77 @@ namespace pitTeam.Patches
             return AccessTools.Method(typeof(FriendListInvitePlayerPanel), nameof(FriendListInvitePlayerPanel.Show));
         }
 
+        // [InviteDiag] Last Show() inputs. A native RebuildFriendList that runs while the invite window is
+        // already open leaves the rebuilt rows without a working right-click, so after an "invite accepted"
+        // notification RefreshOpenInvitePanel() calls Show() again with these exact arguments
+        // (same effect as closing and reopening the dialog).
+        private static FriendListInvitePlayerPanel? s_lastShownPanel;
+        private static string? s_lastShownProfileAid;
+        private static Diz.Binding.BindableList<UpdatableChatMember>? s_lastShownFriendsList;
+        private static EFT.UI.Matchmaker.IMatchmakerController? s_lastShownController;
+        private static bool s_refreshInProgress;
+
         [PatchPrefix]
-        private static void PatchPrefix(ref Diz.Binding.BindableList<UpdatableChatMember> friendsList)
+        private static void PatchPrefix(FriendListInvitePlayerPanel __instance, string __0, ref Diz.Binding.BindableList<UpdatableChatMember> friendsList, EFT.UI.Matchmaker.IMatchmakerController __2)
         {
+            RememberShow(__instance, __0, friendsList, __2);
             friendsList = BuildInviteableFriendsList(friendsList);
+        }
+
+        private static void RememberShow(FriendListInvitePlayerPanel panel, string profileAid, Diz.Binding.BindableList<UpdatableChatMember> sourceFriendsList, EFT.UI.Matchmaker.IMatchmakerController controller)
+        {
+            s_lastShownPanel = panel;
+            s_lastShownProfileAid = profileAid;
+            s_lastShownFriendsList = sourceFriendsList;
+            s_lastShownController = controller;
+        }
+
+        // [InviteDiag] Re-runs Show() on the panel that was opened last, with the same original arguments.
+        // Only touches a panel that is still active; a closed or destroyed panel is ignored and the
+        // remembered state is cleared (the next real Show() overwrites it anyway).
+        internal static void RefreshOpenInvitePanel(string trigger)
+        {
+            if (s_refreshInProgress)
+            {
+                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=already-refreshing");
+                return;
+            }
+
+            FriendListInvitePlayerPanel? panel = s_lastShownPanel;
+            string? profileAid = s_lastShownProfileAid;
+            Diz.Binding.BindableList<UpdatableChatMember>? sourceFriendsList = s_lastShownFriendsList;
+            EFT.UI.Matchmaker.IMatchmakerController? controller = s_lastShownController;
+            if (panel == null || sourceFriendsList == null || controller == null || string.IsNullOrEmpty(profileAid))
+            {
+                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=no-remembered-show panelNull={panel == null} friendsNull={sourceFriendsList == null} controllerNull={controller == null} aid={profileAid ?? "<null>"}");
+                return;
+            }
+
+            bool active = InviteDiag.TryBool(() => panel.gameObject != null && panel.gameObject.activeInHierarchy);
+            if (!active)
+            {
+                s_lastShownPanel = null;
+                s_lastShownFriendsList = null;
+                s_lastShownController = null;
+                InviteDiag.Log($"[refresh] skip trigger={trigger} reason=panel-not-active aid={profileAid}");
+                return;
+            }
+
+            s_refreshInProgress = true;
+            try
+            {
+                InviteDiag.Log($"[refresh] ENTER Show trigger={trigger} aid={profileAid} before: {InviteFlowDiag.DescribePanel(panel)}");
+                panel.Show(profileAid, sourceFriendsList, controller);
+                InviteDiag.Log($"[refresh] EXIT Show trigger={trigger} aid={profileAid} after: {InviteFlowDiag.DescribePanel(panel)}");
+            }
+            catch (Exception ex)
+            {
+                InviteDiag.LogFailure("refresh-show", ex);
+            }
+            finally
+            {
+                s_refreshInProgress = false;
+            }
         }
 
         private static Diz.Binding.BindableList<UpdatableChatMember> BuildInviteableFriendsList(Diz.Binding.BindableList<UpdatableChatMember> source)
