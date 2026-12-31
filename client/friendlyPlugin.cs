@@ -689,6 +689,19 @@ namespace pitTeam
             EnablePatch(new TeammateContextMenuButtonsPatch());
             EnablePatch(new TeammateGroupContextMenuButtonsPatch());
             EnablePatch(new InviteNotificationDiagPatch());
+            // [InviteDiag] round 2: trace the native invite click chain end to end (read-only).
+            EnablePatch(new RaidContextExecuteInteractionDiagPatch());
+            EnablePatch(new RaidContextExecuteInternalDiagPatch());
+            EnablePatch(new RaidInviteInGroupDiagPatch());
+            EnablePatch(new RaidInviteCallbackDiagPatch());
+            EnablePatch(new RaidIsInvitedDiagPatch());
+            EnablePatch(new InviteSendDiagPatch());
+            EnablePatch(new InviteAddSentDiagPatch());
+            EnablePatch(new InviteRemoveSentDiagPatch());
+            EnablePatch(new InviteClearSentDiagPatch());
+            EnablePatch(new FriendListRequestGroupContextMenuDiagPatch());
+            EnablePatch(new FriendListRequestFriendContextMenuDiagPatch());
+            EnablePatch(new FriendListRebuildDiagPatch());
             EnablePatch(new ChatInvitePlayersPanelRefreshPatch());
             EnablePatch(new ChatCreateDialoguePanelRefreshPatch());
             EnablePatch(new ChatFriendsRequestsPanelRefreshPatch());
